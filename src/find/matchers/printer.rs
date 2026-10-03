@@ -78,7 +78,7 @@ impl Printer {
 }
 
 impl Matcher for Printer {
-    #[cfg(feature = "vnfs")]
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
     fn metadata_fields(&self) -> vnfs::MetadataFields {
         vnfs::MetadataFields::MODE
     }
