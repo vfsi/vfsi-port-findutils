@@ -78,23 +78,46 @@ impl Ls {
         let metadata = file_info.metadata().unwrap();
 
         let inode_number = metadata.ino();
-        // st_blocks counts 512-byte units; -ls shows 1 KiB ones
-        let number_of_blocks = metadata.blocks().div_ceil(2);
-        let permission = uucore::fs::display_permissions(metadata, true);
+        let size = match metadata.size() {
+            Ok(size) => size,
+            Err(error) => {
+                let _ = writeln!(
+                    &mut stderr(),
+                    "Error getting size for {}: {error}",
+                    file_info.path().display()
+                );
+                matcher_io.set_exit_code(1);
+                return;
+            }
+        };
+        let number_of_blocks = {
+            let number_of_blocks = size / 1024;
+            let remainder = number_of_blocks % 4;
+
+            if remainder == 0 {
+                if number_of_blocks == 0 {
+                    4
+                } else {
+                    number_of_blocks
+                }
+            } else {
+                number_of_blocks + (4 - (remainder))
+            }
+        };
+        let permission =
+            { format_permissions(metadata.permissions().mode() as uucore::libc::mode_t) };
         let hard_links = metadata.nlink();
-        let user = super::names::user_name(metadata.uid());
-        let group = super::names::group_name(metadata.gid());
-        // Device nodes have no size: the column holds their "major, minor" numbers.
-        let file_type = metadata.file_type();
-        let size = if file_type.is_char_device() || file_type.is_block_device() {
-            let rdev = metadata.rdev() as uucore::libc::dev_t;
-            format!(
-                "{:>3}, {:>3}",
-                uucore::libc::major(rdev),
-                uucore::libc::minor(rdev)
-            )
-        } else {
-            metadata.size().to_string()
+        // Fall back to the numeric id when the uid/gid has no passwd/group entry
+        // (unmapped owner) — matching GNU find, which never crashes. uucore::entries
+        // serializes the non-thread-safe getpwuid/getgrgid behind a mutex.
+        let user =
+            uucore::entries::uid2usr(metadata.uid()).unwrap_or_else(|_| metadata.uid().to_string());
+        let group =
+            uucore::entries::gid2grp(metadata.gid()).unwrap_or_else(|_| metadata.gid().to_string());
+        let last_modified = {
+            let system_time = metadata.modified().unwrap();
+            let now_utc: DateTime<chrono::Utc> = system_time.into();
+            now_utc.format("%b %e %H:%M")
         };
         let last_modified = Self::format_last_modified(metadata);
         let mut path = file_info.path().to_string_lossy().into_owned();
@@ -149,7 +172,9 @@ impl Ls {
         let metadata = file_info.metadata().unwrap();
 
         let inode_number = 0;
-        let size = metadata.len();
+        let size = metadata
+            .len()
+            .expect("standard metadata always supplies size");
         let number_of_blocks = {
             let number_of_blocks = size / 1024;
             let remainder = number_of_blocks % 4;
