@@ -24,6 +24,12 @@ use walkdir::WalkDir;
 pub struct Config {
     same_file_system: bool,
     depth_first: bool,
+    /// Whether -depth (or -d) was given, rather than implied by -delete.
+    explicit_depth: bool,
+    /// Whether the expression uses -prune.
+    uses_prune: bool,
+    /// Whether the expression uses -delete.
+    uses_delete: bool,
     min_depth: usize,
     max_depth: usize,
     sorted_output: bool,
@@ -31,13 +37,14 @@ pub struct Config {
     version_requested: bool,
     today_start: bool,
     no_leaf_dirs: bool,
+    ignore_readdir_race: bool,
     follow: Follow,
     files0_argument: Option<String>,
     /// Whether the expression uses -ok or -okdir, which prompt on stderr and
     /// read the answer from stdin when there is no terminal.
     interactive_exec: bool,
-    /// Shared by every -ls and -printf that writes to standard output, so
-    /// that a failed write is reported only once.
+    /// Shared by every action that writes to standard output, so that a
+    /// failed write is reported only once.
     stdout_errors: matchers::StdoutErrors,
 }
 
@@ -46,6 +53,9 @@ impl Default for Config {
         Self {
             same_file_system: false,
             depth_first: false,
+            explicit_depth: false,
+            uses_prune: false,
+            uses_delete: false,
             min_depth: 0,
             max_depth: usize::MAX,
             sorted_output: false,
@@ -56,6 +66,7 @@ impl Default for Config {
             // and this configuration field will exist as
             // a compatibility item for GNU findutils.
             no_leaf_dirs: false,
+            ignore_readdir_race: false,
             follow: Follow::Never,
             files0_argument: None, // This option exclusively for -files0-from argument.
             interactive_exec: false,
@@ -168,19 +179,33 @@ struct ParsedInfo {
 /// <https://www.gnu.org/software/findutils/manual/html_node/find_html/Starting-points.html>
 struct Files0Paths {
     reader: Box<dyn BufRead>,
+    /// The source as GNU find names it in diagnostics.
+    source: String,
+    /// How many entries have been read, empty ones included.
+    position: usize,
+    /// Set once an empty entry was skipped, which makes find exit with 1.
+    skipped_empty: bool,
 }
 
 impl Files0Paths {
     /// Open the source named by `-files0-from`; `-` means standard input.
     fn open(name: &str) -> Result<Self, Box<dyn Error>> {
-        let reader: Box<dyn BufRead> = if name == "-" {
-            Box::new(BufReader::new(io::stdin()))
+        let (reader, source): (Box<dyn BufRead>, _) = if name == "-" {
+            (
+                Box::new(BufReader::new(io::stdin())),
+                "(standard input)".to_string(),
+            )
         } else {
             let file = std::fs::File::open(name)
                 .map_err(|e| format!("cannot open '{}' for reading: {}", name, e))?;
-            Box::new(BufReader::new(file))
+            (Box::new(BufReader::new(file)), name.to_string())
         };
-        Ok(Self { reader })
+        Ok(Self {
+            reader,
+            source,
+            position: 0,
+            skipped_empty: false,
+        })
     }
 }
 
@@ -193,7 +218,7 @@ impl Iterator for Files0Paths {
             match self.reader.read_until(0, &mut buffer) {
                 Err(e) => return Some(Err(e.into())),
                 Ok(0) => return None,
-                Ok(_) => {}
+                Ok(_) => self.position += 1,
             }
             // A trailing separator terminates the name; without one we are at
             // EOF and the bytes read are still a name.
@@ -202,7 +227,13 @@ impl Iterator for Files0Paths {
             }
             if buffer.is_empty() {
                 // Skip it so as to avoid a file not found error.
-                eprintln!("{}: invalid zero-length file name", program_name());
+                eprintln!(
+                    "{}: '{}':{}: invalid zero-length file name",
+                    program_name(),
+                    self.source,
+                    self.position
+                );
+                self.skipped_empty = true;
                 continue;
             }
             return Some(String::from_utf8(buffer).map_err(Into::into));
@@ -244,7 +275,10 @@ fn parse_args(args: &[&str]) -> Result<ParsedInfo, Box<dyn Error>> {
         paths.push(args[i].to_string());
         i += 1;
     }
-    if i == paths_start {
+    // `.` is only the default when no starting point was given. An explicit
+    // `.` still counts as a file operand for -files0-from below.
+    let paths_given = i > paths_start;
+    if !paths_given {
         paths.push(".".to_string());
     }
     // The matcher builder only sees the expression part of the command line, so
@@ -254,24 +288,24 @@ fn parse_args(args: &[&str]) -> Result<ParsedInfo, Box<dyn Error>> {
         .map_err(|e| ParseError::shift(e, i))?;
     let mut files0_paths = None;
     if let Some(name) = &config.files0_argument {
-        if paths.len() == 1 && paths[0] == "." {
-            // Both would read stdin, so the starting points and the answers to
-            // the prompts would compete for the same bytes.  GNU find rejects
-            // the combination rather than producing arbitrary results.
-            if name == "-" && config.interactive_exec {
-                return Err(From::from(
-                    "option -files0-from reading from standard input cannot be combined \
-                     with -ok, -okdir",
-                ));
-            }
-            files0_paths = Some(Files0Paths::open(name)?);
-            paths.clear();
-        } else {
+        if paths_given {
             return Err(From::from(format!(
-                "extra operand '{}'\nfile operands cannot be combined with -files0-from",
-                paths[0]
+                "extra operand '{}'\n{}: file operands cannot be combined with -files0-from",
+                paths[0],
+                program_name()
             )));
         }
+        // Both would read stdin, so the starting points and the answers to
+        // the prompts would compete for the same bytes.  GNU find rejects
+        // the combination rather than producing arbitrary results.
+        if name == "-" && config.interactive_exec {
+            return Err(From::from(
+                "option -files0-from reading from standard input cannot be combined \
+                 with -ok, -okdir",
+            ));
+        }
+        files0_paths = Some(Files0Paths::open(name)?);
+        paths.clear();
     }
     Ok(ParsedInfo {
         matcher,
@@ -327,12 +361,29 @@ fn process_dir(
     let mut current_dir: Option<PathBuf> = None;
     while let Some(result) = it.next() {
         match WalkEntry::from_walkdir(result, config.follow) {
+            // With -ignore_readdir_race, an entry that vanished after its
+            // parent directory was read is not an error.  Starting points
+            // (depth 0) are still reported, as GNU find does.
+            Err(err)
+                if config.ignore_readdir_race
+                    && err.is_not_found()
+                    && err.depth().is_some_and(|depth| depth > 0) => {}
             Err(err) => {
                 ret = 1;
-                writeln!(&mut stderr(), "Error: {err}").unwrap();
+                let message = uucore::error::strip_errno(&io::Error::from(&err));
+                match err.path() {
+                    Some(path) => writeln!(
+                        &mut stderr(),
+                        "{}: '{}': {message}",
+                        program_name(),
+                        path.display()
+                    ),
+                    None => writeln!(&mut stderr(), "{}: {message}", program_name()),
+                }
+                .unwrap();
             }
             Ok(entry) => {
-                let mut matcher_io = matchers::MatcherIO::new(deps);
+                let mut matcher_io = matchers::MatcherIO::for_walk(deps, dir.as_ref(), config);
 
                 let new_dir = entry.path().parent().map(std::path::Path::to_path_buf);
                 if new_dir != current_dir {
@@ -351,14 +402,17 @@ fn process_dir(
                     *quit = true;
                     break;
                 }
-                if matcher_io.should_skip_current_dir() {
+                // -prune does nothing under -depth: the directory's contents
+                // have already been visited, and skipping now would skip the
+                // rest of its parent instead.
+                if matcher_io.should_skip_current_dir() && !config.depth_first {
                     it.skip_current_dir();
                 }
             }
         }
     }
 
-    let mut matcher_io = matchers::MatcherIO::new(deps);
+    let mut matcher_io = matchers::MatcherIO::for_walk(deps, dir.as_ref(), config);
     if let Some(dir) = current_dir.take() {
         matcher.finished_dir(dir.as_path(), &mut matcher_io);
     }
@@ -441,8 +495,9 @@ fn do_find(args: &[&str], deps: &dyn Dependencies) -> Result<i32, Box<dyn Error>
         return Ok(0);
     }
 
+    let mut files0_paths = paths_and_matcher.files0_paths;
     let paths: Box<dyn Iterator<Item = Result<String, Box<dyn Error>>>> =
-        match paths_and_matcher.files0_paths {
+        match files0_paths.as_mut() {
             Some(files0_paths) => Box::new(files0_paths),
             None => Box::new(paths_and_matcher.paths.into_iter().map(Ok)),
         };
@@ -464,6 +519,9 @@ fn do_find(args: &[&str], deps: &dyn Dependencies) -> Result<i32, Box<dyn Error>
         if quit {
             break;
         }
+    }
+    if ret == 0 && files0_paths.is_some_and(|files0_paths| files0_paths.skipped_empty) {
+        ret = 1;
     }
 
     Ok(ret)
@@ -497,6 +555,8 @@ Positional options:
  -d / -depth              Process directory contents before directory itself
  -mount / -xdev           Do not descend into other file systems
  -noleaf                  Do not optimize by assuming 2+ hard links
+ -ignore_readdir_race     Do not report files that vanish during the search
+ -noignore_readdir_race   Report files that vanish during the search (default)
  -sorted                  Sort directory contents by name (non-standard)
  -regextype type          Set regex syntax (default: emacs)
  -files0-from file        Read starting points from file, NUL-separated

@@ -11,8 +11,6 @@ use std::io::{stderr, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-use chrono::{format::StrftimeItems, DateTime, Local};
-
 use super::{FileType, Matcher, MatcherIO, StdoutErrors, WalkEntry, WalkError};
 
 #[cfg(unix)]
@@ -24,10 +22,20 @@ enum Justify {
     Right,
 }
 
+/// The `+`, space, `#` and `0` flags of a directive. Like GNU find, they only
+/// change the numeric directives `%d` and `%m`.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Flags {
+    plus: bool,
+    space: bool,
+    alternate: bool,
+    zero: bool,
+}
+
+const CTIME_FORMAT: &str = "%a %b %e %H:%M:%S.%9f0 %Y";
+
 #[derive(Debug, PartialEq, Eq)]
 enum TimeFormat {
-    /// Follow ctime(3).
-    Ctime,
     /// Seconds since the epoch, as a float w/ nanosecond part.
     SinceEpoch,
     /// Follow strftime-compatible syntax
@@ -38,25 +46,22 @@ impl TimeFormat {
     fn apply(&self, time: SystemTime) -> Result<Cow<'static, str>, Box<dyn Error>> {
         let formatted = match self {
             Self::SinceEpoch => {
-                let duration = time.duration_since(SystemTime::UNIX_EPOCH)?;
-                format!("{}.{:09}0", duration.as_secs(), duration.subsec_nanos())
-            }
-            Self::Ctime => {
-                const CTIME_FORMAT: &str = "%a %b %d %H:%M:%S.%f0 %Y";
-
-                DateTime::<Local>::from(time)
-                    .format(CTIME_FORMAT)
-                    .to_string()
+                let nanos = match time.duration_since(SystemTime::UNIX_EPOCH) {
+                    Ok(duration) => i128::try_from(duration.as_nanos())?,
+                    Err(error) => -i128::try_from(error.duration().as_nanos())?,
+                };
+                // GNU prints signed whole seconds with a nonnegative fraction,
+                // so half a second before the epoch is -1.5000000000.
+                let seconds = nanos.div_euclid(1_000_000_000);
+                let fraction = nanos.rem_euclid(1_000_000_000);
+                format!("{seconds}.{fraction:09}0")
             }
             Self::Strftime(format) => {
-                // Handle a special case
-                // GNU prints a fixed-width fraction: dot, nine nanosecond
-                // digits, plus a trailing literal zero. chrono's `%.f` would
-                // drop the fraction (and the dot) entirely when it is zero.
-                let custom_format = format.replace("%+", "%Y-%m-%d+%H:%M:%S.%f0");
-                DateTime::<Local>::from(time)
-                    .format(&custom_format)
-                    .to_string()
+                let zoned = jiff::Timestamp::try_from(time)?.to_zoned(jiff::tz::TimeZone::system());
+                let config = jiff::fmt::strtime::Config::new()
+                    .custom(jiff::fmt::strtime::PosixCustom::new());
+                jiff::fmt::strtime::BrokenDownTime::from(&zoned)
+                    .to_string_with_config(&config, format)?
             }
         };
 
@@ -120,11 +125,14 @@ enum FormatDirective {
 #[derive(Debug, PartialEq, Eq)]
 enum FormatComponent {
     Literal(String),
+    Byte(u8),
     Flush,
     Directive {
         directive: FormatDirective,
         width: Option<usize>,
+        precision: Option<usize>,
         justify: Justify,
+        flags: Flags,
     },
 }
 
@@ -188,10 +196,8 @@ impl FormatStringParser<'_> {
                 .collect();
             let code = u32::from_str_radix(&octal, OCTAL_RADIX)?;
             self.advance_by(octal.len())?;
-            return match char::from_u32(code) {
-                Some(c) => Ok(FormatComponent::Literal(c.to_string())),
-                None => Err(format!("Invalid character value: \\{octal}").into()),
-            };
+            // GNU octal escapes emit one byte, truncating values above 0xff.
+            return Ok(FormatComponent::Byte(code as u8));
         }
 
         self.advance_one()?;
@@ -223,6 +229,16 @@ impl FormatStringParser<'_> {
     }
 
     fn parse_format_width(&mut self) -> Result<Option<usize>, Box<dyn Error>> {
+        let width = self.parse_format_number()?;
+        match width {
+            Some(width) if width > u16::MAX as usize => {
+                Err(format!("Format width too large: {width}").into())
+            }
+            _ => Ok(width),
+        }
+    }
+
+    fn parse_format_number(&mut self) -> Result<Option<usize>, Box<dyn Error>> {
         let start = self.string;
         let mut digits = 0;
 
@@ -237,9 +253,6 @@ impl FormatStringParser<'_> {
             let width: usize = digits
                 .parse()
                 .map_err(|_| format!("Invalid format width: {digits}"))?;
-            if width > u16::MAX as usize {
-                return Err(format!("Format width too large: {digits}").into());
-            }
             Ok(Some(width))
         } else {
             Ok(None)
@@ -249,27 +262,30 @@ impl FormatStringParser<'_> {
     fn parse_time_specifier(&mut self, first: char) -> Result<TimeFormat, Box<dyn Error>> {
         match self.advance_one()? {
             '@' => Ok(TimeFormat::SinceEpoch),
-            'S' => Ok(TimeFormat::Strftime("%S.%f0".to_string())),
+            '+' => Ok(TimeFormat::Strftime("%Y-%m-%d+%H:%M:%S.%9f0".to_string())),
+            'S' => Ok(TimeFormat::Strftime("%S.%9f0".to_string())),
+            // Like %S, the seconds of %T and %X carry the same fraction.
+            'T' | 'X' => Ok(TimeFormat::Strftime("%H:%M:%S.%9f0".to_string())),
             c => {
-                // We can't store the parsed items inside TimeFormat, because the items
-                // take a reference to the full format string, but we still try to parse
-                // it here so that errors get caught early.
                 let format = format!("%{c}");
-                match StrftimeItems::new(&format).next() {
-                    None | Some(chrono::format::Item::Error) => {
-                        Err(format!("Invalid time specifier: %{first}{c}").into())
-                    }
-                    Some(_item) => Ok(TimeFormat::Strftime(format)),
+                let dummy = jiff::Timestamp::UNIX_EPOCH.to_zoned(jiff::tz::TimeZone::UTC);
+                if jiff::fmt::strtime::format(&format, &dummy).is_err() {
+                    return Err(format!("Invalid time specifier: %{first}{c}").into());
                 }
+                Ok(TimeFormat::Strftime(format))
             }
         }
     }
 
     fn parse_format_specifier(&mut self) -> Result<FormatComponent, Box<dyn Error>> {
+        let start = self.string;
         let mut justify = Justify::Right;
+        let mut flags = Flags::default();
         loop {
             match self.front()? {
-                ' ' => (),
+                ' ' => flags.space = true,
+                '+' => flags.plus = true,
+                '#' => flags.alternate = true,
                 '-' => justify = Justify::Left,
                 _ => break,
             }
@@ -277,8 +293,24 @@ impl FormatStringParser<'_> {
             // safe to unwrap: .front() already succeeded above.
             self.advance_one().unwrap();
         }
+        // GNU find only takes `0` after the other flags.
+        if self.front()? == '0' {
+            flags.zero = true;
+            self.advance_one()?;
+        }
 
         let width = self.parse_format_width()?;
+        let precision = if self.front()? == '.' {
+            self.advance_one()?;
+            // A precision too large for usize is still too large to print, so
+            // saturate it; print() reports it as GNU find does.
+            Some(match self.parse_format_number() {
+                Ok(precision) => precision.unwrap_or(0),
+                Err(_) => usize::MAX,
+            })
+        } else {
+            None
+        };
 
         let first = self.advance_one()?;
         if first == '%' {
@@ -286,12 +318,12 @@ impl FormatStringParser<'_> {
         }
 
         let directive = match first {
-            'a' => FormatDirective::AccessTime(TimeFormat::Ctime),
+            'a' => FormatDirective::AccessTime(TimeFormat::Strftime(CTIME_FORMAT.to_string())),
             'A' => FormatDirective::AccessTime(self.parse_time_specifier(first)?),
             'b' => FormatDirective::Blocks {
                 large_blocks: false,
             },
-            'c' => FormatDirective::ChangeTime(TimeFormat::Ctime),
+            'c' => FormatDirective::ChangeTime(TimeFormat::Strftime(CTIME_FORMAT.to_string())),
             'C' => FormatDirective::ChangeTime(self.parse_time_specifier(first)?),
             'd' => FormatDirective::Depth,
             'D' => FormatDirective::Device,
@@ -315,7 +347,9 @@ impl FormatStringParser<'_> {
             },
             's' => FormatDirective::Size,
             'S' => FormatDirective::Sparseness,
-            't' => FormatDirective::ModificationTime(TimeFormat::Ctime),
+            't' => {
+                FormatDirective::ModificationTime(TimeFormat::Strftime(CTIME_FORMAT.to_string()))
+            }
             'T' => FormatDirective::ModificationTime(self.parse_time_specifier(first)?),
             'u' => FormatDirective::User { as_name: true },
             'U' => FormatDirective::User { as_name: false },
@@ -329,14 +363,17 @@ impl FormatStringParser<'_> {
                     "{}: warning: unrecognized format directive '%{first}'",
                     crate::find::program_name()
                 );
-                return Ok(FormatComponent::Literal(format!("%{first}")));
+                let text = &start[..start.len() - self.string.len()];
+                return Ok(FormatComponent::Literal(format!("%{text}")));
             }
         };
 
         Ok(FormatComponent::Directive {
             directive,
             width,
+            precision,
             justify,
+            flags,
         })
     }
 
@@ -360,7 +397,12 @@ impl FormatStringParser<'_> {
                 '%' => self.parse_format_specifier()?,
                 _ => panic!("{}", "Stopped at unexpected character: {self.string}"),
             };
+            // Stop parsing the format at \c and retain the flush component.
+            let is_flush = component == FormatComponent::Flush;
             components.push(component);
+            if is_flush {
+                return Ok(FormatString { components });
+            }
         }
 
         if !self.string.is_empty() {
@@ -381,7 +423,9 @@ impl FormatString {
     }
 }
 
-fn get_starting_point(file_info: &WalkEntry) -> &Path {
+// This ancestor is a component-wise prefix, so it can lose the original
+// spelling of a starting point such as "dir/" or "dir/.".
+fn root_ancestor(file_info: &WalkEntry) -> &Path {
     file_info
         .path()
         .ancestors()
@@ -389,6 +433,74 @@ fn get_starting_point(file_info: &WalkEntry) -> &Path {
         // safe to unwrap: the file's depth should never be longer than its path
         // (...right?).
         .unwrap()
+}
+
+/// The %f directive: the last element of the path.
+///
+/// A starting point is spelled out as given ("dir/" gives "dir/", "dir/."
+/// gives "."), not by its last normalised component, which `file_name()`
+/// returns for `-name`. Entries found while walking use `file_name()`.
+fn format_basename(file_info: &WalkEntry) -> Cow<'_, str> {
+    #[cfg(unix)]
+    if file_info.depth() == 0 {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = file_info.path().as_os_str().as_bytes();
+        if !bytes.is_empty() {
+            return String::from_utf8_lossy(basename_bytes(bytes));
+        }
+    }
+
+    file_info.file_name().to_string_lossy()
+}
+
+/// The text after the last slash of a path, with one trailing slash kept if
+/// the path had any. A path of only slashes is the root, "/".
+#[cfg(unix)]
+fn basename_bytes(bytes: &[u8]) -> &[u8] {
+    let Some(last) = bytes.iter().rposition(|&b| b != b'/') else {
+        return b"/";
+    };
+    let start = bytes[..last]
+        .iter()
+        .rposition(|&b| b == b'/')
+        .map_or(0, |i| i + 1);
+    let end = (last + 2).min(bytes.len());
+    &bytes[start..end]
+}
+
+/// The %h directive: everything before the last element of the path.
+fn format_dirname(path: &Path) -> Cow<'_, str> {
+    // Cut at the last slash of the path as it was spelled, so that "a//b"
+    // gives "a/" like GNU find and %h/%f still spells out %p. Path::parent()
+    // would collapse the doubled slash.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+
+        let bytes = path.as_os_str().as_bytes();
+        // One character followed only by two or more slashes (".//", "///") is
+        // cut at its last slash, keeping the others.
+        if bytes.len() > 2 && bytes[1..].iter().all(|&b| b == b'/') {
+            return String::from_utf8_lossy(&bytes[..bytes.len() - 1]);
+        }
+        // A path of only slashes (the root) has nothing before it.
+        let Some(last) = bytes.iter().rposition(|&b| b != b'/') else {
+            return "".into();
+        };
+        match bytes[..last].iter().rposition(|&b| b == b'/') {
+            None => ".".into(),
+            Some(slash) => String::from_utf8_lossy(&bytes[..slash]),
+        }
+    }
+
+    #[cfg(not(unix))]
+    match path.parent() {
+        None => "".into(),
+        Some(p) if p == Path::new("/") => "".into(),
+        Some(p) if p == Path::new("") => ".".into(),
+        Some(parent) => parent.to_string_lossy(),
+    }
 }
 
 fn format_non_link_file_type(file_type: FileType) -> char {
@@ -403,8 +515,70 @@ fn format_non_link_file_type(file_type: FileType) -> char {
     }
 }
 
+/// Apply a directive's precision and flags the way GNU find does: `%d` and
+/// `%m` are printed like a C integer conversion (decimal and octal), `%S` is
+/// left alone, and every other directive is a string, cut to the precision.
+fn apply_precision_and_flags<'a>(
+    directive: &FormatDirective,
+    content: Cow<'a, str>,
+    precision: Option<usize>,
+    flags: &Flags,
+    width: Option<usize>,
+    justify: &Justify,
+) -> Cow<'a, [u8]> {
+    let octal = match directive {
+        FormatDirective::Depth => false,
+        FormatDirective::Permissions(PermissionsFormat::Octal) => true,
+        FormatDirective::Sparseness => return str_bytes(content),
+        _ => {
+            // Like GNU find, the precision counts bytes, even inside a character.
+            let mut bytes = str_bytes(content);
+            if let Some(precision) = precision {
+                match &mut bytes {
+                    Cow::Borrowed(b) => *b = &b[..precision.min(b.len())],
+                    Cow::Owned(b) => b.truncate(precision),
+                }
+            }
+            return bytes;
+        }
+    };
+
+    let mut digits = content.into_owned();
+    if precision == Some(0) && digits == "0" {
+        digits.clear();
+    }
+    if let Some(precision) = precision {
+        let zeros = precision.saturating_sub(digits.len());
+        digits.insert_str(0, &"0".repeat(zeros));
+    }
+    if octal && flags.alternate && !digits.starts_with('0') {
+        digits.insert(0, '0');
+    }
+    let sign = match (octal, flags.plus, flags.space) {
+        (false, true, _) => "+",
+        (false, false, true) => " ",
+        _ => "",
+    };
+    if let (Some(width), true) = (
+        width,
+        flags.zero && precision.is_none() && *justify == Justify::Right,
+    ) {
+        let pad = width.saturating_sub(sign.len());
+        digits = format!("{digits:0>pad$}");
+    }
+    format!("{sign}{digits}").into_bytes().into()
+}
+
+fn str_bytes(s: Cow<'_, str>) -> Cow<'_, [u8]> {
+    match s {
+        Cow::Borrowed(s) => Cow::Borrowed(s.as_bytes()),
+        Cow::Owned(s) => Cow::Owned(s.into_bytes()),
+    }
+}
+
 fn format_directive<'entry>(
     file_info: &'entry WalkEntry,
+    starting_point: Option<&'entry Path>,
     directive: &FormatDirective,
 ) -> Result<Cow<'entry, str>, Box<dyn Error>> {
     let meta = || file_info.metadata();
@@ -418,7 +592,7 @@ fn format_directive<'entry>(
     let res: Cow<'entry, str> = match directive {
         FormatDirective::AccessTime(tf) => tf.apply(meta()?.accessed()?)?,
 
-        FormatDirective::Basename => file_info.file_name().to_string_lossy(),
+        FormatDirective::Basename => format_basename(file_info),
 
         FormatDirective::Blocks { large_blocks } => {
             #[cfg(unix)]
@@ -462,12 +636,7 @@ fn format_directive<'entry>(
         // - "." also returns "."
         // - ".." returns "." (???)
         // These are all (thankfully) documented on the find(1) man page.
-        FormatDirective::Dirname => match file_info.path().parent() {
-            None => "".into(),
-            Some(p) if p == Path::new("/") => "".into(),
-            Some(p) if p == Path::new("") => ".".into(),
-            Some(parent) => parent.to_string_lossy(),
-        },
+        FormatDirective::Dirname => format_dirname(file_info.path()),
 
         #[cfg(not(unix))]
         FormatDirective::Filesystem => "".into(),
@@ -489,7 +658,7 @@ fn format_directive<'entry>(
         FormatDirective::Group { as_name } => {
             let gid = meta()?.gid();
             if *as_name {
-                uucore::entries::gid2grp(gid).unwrap_or_else(|_| gid.to_string())
+                super::names::group_name(gid)
             } else {
                 gid.to_string()
             }
@@ -508,15 +677,16 @@ fn format_directive<'entry>(
 
         FormatDirective::ModificationTime(tf) => tf.apply(meta()?.modified()?)?,
 
+        // Skip strip_prefix for %p so a starting point like "dir/" keeps
+        // its trailing slash.
         FormatDirective::Path {
-            strip_starting_point,
+            strip_starting_point: false,
+        } => file_info.path().to_string_lossy(),
+        FormatDirective::Path {
+            strip_starting_point: true,
         } => file_info
             .path()
-            .strip_prefix(if *strip_starting_point {
-                get_starting_point(file_info)
-            } else {
-                Path::new("")
-            })
+            .strip_prefix(root_ancestor(file_info))
             // safe to unwrap: the prefix is derived *from* the path to begin
             // with, so it cannot be invalid.
             .unwrap()
@@ -534,7 +704,7 @@ fn format_directive<'entry>(
         FormatDirective::Permissions(PermissionsFormat::Octal) => "777".into(),
         #[cfg(unix)]
         FormatDirective::Permissions(PermissionsFormat::Octal) => {
-            format!("{:>03o}", meta()?.mode() & 0o777).into()
+            format!("{:o}", meta()?.mode() & 0o7777).into()
         }
 
         FormatDirective::Size => meta()?.len()?.to_string().into(),
@@ -559,10 +729,13 @@ fn format_directive<'entry>(
             }
         }
 
-        FormatDirective::StartingPoint => get_starting_point(file_info).to_string_lossy(),
+        FormatDirective::StartingPoint => starting_point
+            .unwrap_or_else(|| root_ancestor(file_info))
+            .to_string_lossy(),
 
         FormatDirective::SymlinkTarget => {
-            if file_info.path_is_symlink() {
+            // Followed links have their target's type; dangling links remain symlinks.
+            if file_info.file_type().is_symlink() {
                 fs::read_link(file_info.path())?
                     .to_string_lossy()
                     .into_owned()
@@ -572,7 +745,7 @@ fn format_directive<'entry>(
             }
         }
 
-        FormatDirective::Type { follow_links } => if file_info.path_is_symlink() {
+        FormatDirective::Type { follow_links } => if file_info.file_type().is_symlink() {
             if *follow_links {
                 match file_info.path().metadata().map_err(WalkError::from) {
                     Ok(meta) => format_non_link_file_type(meta.file_type().into()),
@@ -595,7 +768,7 @@ fn format_directive<'entry>(
         FormatDirective::User { as_name } => {
             let uid = meta()?.uid();
             if *as_name {
-                uucore::entries::uid2usr(uid).unwrap_or_else(|_| uid.to_string())
+                super::names::user_name(uid)
             } else {
                 uid.to_string()
             }
@@ -628,28 +801,51 @@ impl Printf {
         self
     }
 
-    fn print(&self, file_info: &WalkEntry, mut out: impl Write) -> std::io::Result<()> {
+    fn print(
+        &self,
+        file_info: &WalkEntry,
+        starting_point: Option<&Path>,
+        mut out: impl Write,
+    ) -> std::io::Result<()> {
+        let mut result = Ok(());
         for component in &self.format.components {
             match component {
                 FormatComponent::Literal(literal) => write!(out, "{literal}")?,
-                FormatComponent::Flush => out.flush()?,
+                FormatComponent::Byte(byte) => out.write_all(&[*byte])?,
+                // \c stops the rest of this format, as in GNU find
+                FormatComponent::Flush => {
+                    out.flush()?;
+                    break;
+                }
+                FormatComponent::Directive {
+                    precision: Some(precision),
+                    ..
+                } if *precision > i32::MAX as usize => {
+                    // Like GNU find, print nothing for it, go on with the rest
+                    // of the format, and fail with EOVERFLOW.
+                    result = Err(std::io::Error::other(
+                        "Value too large for defined data type",
+                    ));
+                }
                 FormatComponent::Directive {
                     directive,
                     width,
+                    precision,
                     justify,
-                } => match format_directive(file_info, directive) {
+                    flags,
+                } => match format_directive(file_info, starting_point, directive) {
                     Ok(content) => {
-                        if let Some(width) = width {
-                            match justify {
-                                Justify::Left => {
-                                    write!(out, "{content:<width$}")?;
-                                }
-                                Justify::Right => {
-                                    write!(out, "{content:>width$}")?;
-                                }
-                            }
-                        } else {
-                            write!(out, "{content}")?;
+                        let content = apply_precision_and_flags(
+                            directive, content, *precision, flags, *width, justify,
+                        );
+                        // GNU find pads to the width in bytes, not characters.
+                        let pad = width.map_or(0, |width| width.saturating_sub(content.len()));
+                        if *justify == Justify::Right {
+                            write!(out, "{:pad$}", "")?;
+                        }
+                        out.write_all(&content)?;
+                        if *justify == Justify::Left {
+                            write!(out, "{:pad$}", "")?;
                         }
                     }
                     Err(e) => {
@@ -664,7 +860,10 @@ impl Printf {
             }
         }
 
-        Ok(())
+        // Flush like -print does, so that write errors are reported and the
+        // output comes before that of any later -exec.
+        out.flush()?;
+        result
     }
 
     fn handle_output_error(&self, error: &std::io::Error, matcher_io: &mut MatcherIO) {
@@ -689,9 +888,13 @@ impl Printf {
 impl Matcher for Printf {
     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
         let result = if let Some((file, _)) = &self.output_file {
-            self.print(file_info, file)
+            self.print(file_info, matcher_io.starting_point, file)
         } else {
-            self.print(file_info, &mut *matcher_io.deps.get_output().borrow_mut())
+            self.print(
+                file_info,
+                matcher_io.starting_point,
+                &mut *matcher_io.deps.get_output().borrow_mut(),
+            )
         };
 
         if let Err(error) = result {
@@ -711,7 +914,6 @@ mod tests {
     use std::fs::File;
     use std::io::{ErrorKind, Write};
 
-    use chrono::{Duration, TimeZone};
     use tempfile::Builder;
 
     use super::*;
@@ -755,16 +957,100 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn test_format_dirname() {
+        for (path, expected) in [
+            ("", ""),
+            ("/", ""),
+            ("//", ""),
+            ("/a", ""),
+            ("//a", "/"),
+            ("/a/", ""),
+            (".", "."),
+            ("a", "."),
+            ("a/", "."),
+            ("a/b", "a"),
+            ("a//b", "a/"),
+            ("a//b//", "a/"),
+            ("/a/b", "/a"),
+            ("./a/b/c", "./a/b"),
+            ("./", "."),
+            (".//", "./"),
+            ("///", "//"),
+        ] {
+            assert_eq!(format_dirname(Path::new(path)), expected, "path {path:?}");
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_basename_bytes() {
+        for (path, expected) in [
+            ("/", "/"),
+            ("//", "/"),
+            ("///", "/"),
+            (".", "."),
+            ("./", "./"),
+            (".//", "./"),
+            ("a", "a"),
+            ("foo/", "foo/"),
+            ("foo/.", "."),
+            ("./.", "."),
+            ("a/b", "b"),
+            ("a//b//", "b/"),
+            ("/a", "a"),
+        ] {
+            assert_eq!(
+                basename_bytes(path.as_bytes()),
+                expected.as_bytes(),
+                "path {path:?}"
+            );
+        }
+    }
+
+    #[test]
     fn print_propagates_output_errors() -> Result<(), Box<dyn Error>> {
         let abbbc = get_dir_entry_for("./test_data/simple", "abbbc");
 
-        for format in ["literal", "%p", "\\c"] {
+        for format in ["literal", "%p", "\\c", "\\377"] {
             let printf = Printf::new(format, None)?;
             assert_eq!(
                 printf
-                    .print(&abbbc, FailingWriter(ErrorKind::Other))
+                    .print(&abbbc, None, FailingWriter(ErrorKind::Other))
                     .map_err(|error| error.kind()),
                 Err(ErrorKind::Other)
+            );
+        }
+
+        Ok(())
+    }
+
+    /// Accepts every write but fails to flush, like a buffered stdout on a
+    /// full disk.
+    struct FailingFlushWriter;
+
+    impl Write for FailingFlushWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(ErrorKind::StorageFull.into())
+        }
+    }
+
+    #[test]
+    fn print_flushes_its_output() -> Result<(), Box<dyn Error>> {
+        let abbbc = get_dir_entry_for("./test_data/simple", "abbbc");
+
+        for format in ["literal", "%p", "%p\\0", "%p\\n", "\\c"] {
+            let printf = Printf::new(format, None)?;
+            assert_eq!(
+                printf
+                    .print(&abbbc, None, FailingFlushWriter)
+                    .map_err(|error| error.kind()),
+                Err(ErrorKind::StorageFull),
+                "format {format:?}"
             );
         }
 
@@ -809,14 +1095,13 @@ mod tests {
                 .components,
             vec![
                 FormatComponent::Literal("abc".to_owned()),
-                FormatComponent::Literal("\0".to_owned()),
+                FormatComponent::Byte(0),
                 FormatComponent::Literal("\t".to_owned()),
                 FormatComponent::Literal("\n".to_owned()),
                 FormatComponent::Literal("\\".to_owned()),
-                FormatComponent::Literal("a".to_owned()),
+                FormatComponent::Byte(b'a'),
                 FormatComponent::Literal("de".to_owned()),
                 FormatComponent::Flush,
-                FormatComponent::Literal("f".to_owned())
             ]
         );
 
@@ -844,21 +1129,21 @@ mod tests {
         assert_eq!(
             FormatString::parse("\\0€").unwrap().components,
             vec![
-                FormatComponent::Literal("\0".to_owned()),
+                FormatComponent::Byte(0),
                 FormatComponent::Literal("€".to_owned()),
             ]
         );
         assert_eq!(
             FormatString::parse("\\1😀").unwrap().components,
             vec![
-                FormatComponent::Literal("\u{1}".to_owned()),
+                FormatComponent::Byte(1),
                 FormatComponent::Literal("😀".to_owned()),
             ]
         );
         assert_eq!(
             FormatString::parse("\\00é").unwrap().components,
             vec![
-                FormatComponent::Literal("\0".to_owned()),
+                FormatComponent::Byte(0),
                 FormatComponent::Literal("é".to_owned()),
             ]
         );
@@ -883,7 +1168,9 @@ mod tests {
             FormatComponent::Directive {
                 directive,
                 width: None,
+                precision: None,
                 justify: Justify::Right,
+                flags: Flags::default(),
             }
         }
 
@@ -893,7 +1180,9 @@ mod tests {
                 .components,
             vec![
                 FormatComponent::Literal("%".to_owned()),
-                unaligned_directive(FormatDirective::AccessTime(TimeFormat::Ctime)),
+                unaligned_directive(FormatDirective::AccessTime(TimeFormat::Strftime(
+                    CTIME_FORMAT.to_string()
+                ))),
                 unaligned_directive(FormatDirective::AccessTime(TimeFormat::SinceEpoch)),
                 unaligned_directive(FormatDirective::AccessTime(TimeFormat::Strftime(
                     "%k".to_string()
@@ -901,7 +1190,9 @@ mod tests {
                 unaligned_directive(FormatDirective::Blocks {
                     large_blocks: false
                 }),
-                unaligned_directive(FormatDirective::ChangeTime(TimeFormat::Ctime)),
+                unaligned_directive(FormatDirective::ChangeTime(TimeFormat::Strftime(
+                    CTIME_FORMAT.to_string()
+                ))),
                 unaligned_directive(FormatDirective::ChangeTime(TimeFormat::SinceEpoch)),
                 unaligned_directive(FormatDirective::ChangeTime(TimeFormat::Strftime(
                     "%H".to_string()
@@ -937,7 +1228,9 @@ mod tests {
                 }),
                 unaligned_directive(FormatDirective::Size),
                 unaligned_directive(FormatDirective::Sparseness),
-                unaligned_directive(FormatDirective::ModificationTime(TimeFormat::Ctime)),
+                unaligned_directive(FormatDirective::ModificationTime(TimeFormat::Strftime(
+                    CTIME_FORMAT.to_string()
+                ))),
                 unaligned_directive(FormatDirective::ModificationTime(TimeFormat::SinceEpoch)),
                 unaligned_directive(FormatDirective::ModificationTime(TimeFormat::Strftime(
                     "%d".to_string()
@@ -968,35 +1261,160 @@ mod tests {
                 FormatComponent::Directive {
                     directive: FormatDirective::Depth,
                     justify: Justify::Right,
-                    width: None
+                    width: None,
+                    precision: None,
+                    flags: Flags::default(),
                 },
                 FormatComponent::Directive {
                     directive: FormatDirective::Size,
                     justify: Justify::Left,
-                    width: None
+                    width: None,
+                    precision: None,
+                    flags: Flags::default(),
                 },
                 FormatComponent::Directive {
                     directive: FormatDirective::Sparseness,
                     justify: Justify::Right,
-                    width: Some(5)
+                    width: Some(5),
+                    precision: None,
+                    flags: Flags::default(),
                 },
                 FormatComponent::Directive {
                     directive: FormatDirective::HardlinkCount,
                     justify: Justify::Left,
-                    width: Some(12)
+                    width: Some(12),
+                    precision: None,
+                    flags: Flags::default(),
                 },
                 FormatComponent::Directive {
                     directive: FormatDirective::Basename,
                     justify: Justify::Right,
-                    width: Some(3)
+                    width: Some(3),
+                    precision: None,
+                    flags: Flags {
+                        space: true,
+                        ..Flags::default()
+                    },
                 },
                 FormatComponent::Directive {
                     directive: FormatDirective::Inode,
                     justify: Justify::Left,
-                    width: Some(4)
+                    width: Some(4),
+                    precision: None,
+                    flags: Flags {
+                        space: true,
+                        ..Flags::default()
+                    },
                 },
             ]
         );
+    }
+
+    #[test]
+    fn test_parse_precision_and_flags() {
+        assert_eq!(
+            FormatString::parse("%-+ #08.3d").unwrap().components,
+            vec![FormatComponent::Directive {
+                directive: FormatDirective::Depth,
+                width: Some(8),
+                precision: Some(3),
+                justify: Justify::Left,
+                flags: Flags {
+                    plus: true,
+                    space: true,
+                    alternate: true,
+                    zero: true,
+                },
+            }]
+        );
+        assert_eq!(
+            FormatString::parse("%.f").unwrap().components,
+            vec![FormatComponent::Directive {
+                directive: FormatDirective::Basename,
+                width: None,
+                precision: Some(0),
+                justify: Justify::Right,
+                flags: Flags::default(),
+            }]
+        );
+    }
+
+    #[test]
+    fn test_printf_precision_and_flags() {
+        let file_info = get_dir_entry_for("test_data/simple", "abbbc");
+        let deps = FakeDependencies::new();
+
+        let matcher =
+            Printf::new("%.3f|%6.2f|%05f|%+f|%+d|%+04d|% d|%.2d|%.0d|%-4d|", None).unwrap();
+        assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+        assert_eq!(
+            "abb|    ab|abbbc|abbbc|+1|+001| 1|01|1|1   |",
+            deps.get_output_as_string()
+        );
+    }
+
+    #[test]
+    fn test_printf_precision_big_and_depth_zero() {
+        let file_info = get_dir_entry_for("test_data/simple", "abbbc");
+        let deps = FakeDependencies::new();
+        let matcher = Printf::new("%.70000f|", None).unwrap();
+        assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+        assert_eq!("abbbc|", deps.get_output_as_string());
+
+        let file_info = get_dir_entry_for("test_data/simple", "");
+        let deps = FakeDependencies::new();
+        let matcher = Printf::new("%.0d|%.1d|%#d|", None).unwrap();
+        assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+        assert_eq!("|0|0|", deps.get_output_as_string());
+    }
+
+    #[test]
+    fn test_printf_unrecognized_directive_keeps_its_text() {
+        let file_info = get_dir_entry_for("test_data/simple", "abbbc");
+        let deps = FakeDependencies::new();
+
+        // GNU find only takes `0` after the other flags, so `%0-5d` is not `%d`.
+        let matcher = Printf::new("%0-5d|%+.2z|", None).unwrap();
+        assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+        assert_eq!("%0-5d|%+.2z|", deps.get_output_as_string());
+    }
+
+    #[test]
+    fn test_printf_precision_and_width_count_bytes() {
+        let temp_dir = Builder::new().prefix("example").tempdir().unwrap();
+        let temp_dir_path = temp_dir.path().to_string_lossy();
+        File::create(temp_dir.path().join("\u{e9}_ab")).expect("create temp file");
+        let file_info = get_dir_entry_for(&temp_dir_path, "\u{e9}_ab");
+
+        let matcher = Printf::new("%.3f|%5.2f|%-5.1f|", None).unwrap();
+        let mut out = Vec::new();
+        matcher.print(&file_info, None, &mut out).unwrap();
+        assert_eq!(b"\xc3\xa9_|   \xc3\xa9|\xc3    |", out.as_slice());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn test_printf_permissions_precision_and_flags() {
+        let temp_dir = Builder::new().prefix("example").tempdir().unwrap();
+        let temp_dir_path = temp_dir.path().to_string_lossy();
+        let matcher = Printf::new("%#m|%05m|%#.0m|%#5m|%#05m|%.0m|", None).unwrap();
+
+        for (mode, expected) in [
+            (0o644, "0644|00644|0644| 0644|00644|644|"),
+            (0o000, "0|00000|0|    0|00000||"),
+            (0o4755, "04755|04755|04755|04755|04755|4755|"),
+        ] {
+            let name = format!("mode{mode:o}");
+            let file = File::create(temp_dir.path().join(&name)).expect("create temp file");
+            let mut perms = file.metadata().unwrap().permissions();
+            perms.set_mode(mode);
+            file.set_permissions(perms).unwrap();
+
+            let file_info = get_dir_entry_for(&temp_dir_path, &name);
+            let deps = FakeDependencies::new();
+            assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+            assert_eq!(expected, deps.get_output_as_string());
+        }
     }
 
     #[test]
@@ -1007,6 +1425,16 @@ mod tests {
         let matcher = Printf::new("%f,%7f,%-7f", None).unwrap();
         assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
         assert_eq!("abbbc,  abbbc,abbbc  ", deps.get_output_as_string());
+    }
+
+    #[test]
+    fn test_printf_backslash_c_stops_the_format() {
+        let file_info = get_dir_entry_for("test_data/simple", "abbbc");
+        let deps = FakeDependencies::new();
+
+        let matcher = Printf::new("%f\\c%s\n", None).unwrap();
+        assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+        assert_eq!("abbbc", deps.get_output_as_string());
     }
 
     #[test]
@@ -1213,6 +1641,49 @@ mod tests {
     }
 
     #[test]
+    fn test_time_format_since_epoch() {
+        for (offset, expected) in [
+            (-2_500_000_000_i64, "-3.5000000000"),
+            (-1_999_999_900, "-2.0000001000"),
+            (-1_000_000_000, "-1.0000000000"),
+            (-500_000_000, "-1.5000000000"),
+            (-100, "-1.9999999000"),
+            (0, "0.0000000000"),
+            (100, "0.0000001000"),
+            (500_000_000, "0.5000000000"),
+            (1_500_000_000, "1.5000000000"),
+        ] {
+            let duration = std::time::Duration::from_nanos(offset.unsigned_abs());
+            let time = if offset < 0 {
+                SystemTime::UNIX_EPOCH - duration
+            } else {
+                SystemTime::UNIX_EPOCH + duration
+            };
+            assert_eq!(
+                TimeFormat::SinceEpoch.apply(time).unwrap(),
+                expected,
+                "offset: {offset} ns"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(unix)] // Windows SystemTime has 100 ns precision.
+    fn test_time_format_since_epoch_nanosecond_boundaries() {
+        let nanosecond = std::time::Duration::from_nanos(1);
+        for (time, expected) in [
+            (SystemTime::UNIX_EPOCH - nanosecond, "-1.9999999990"),
+            (SystemTime::UNIX_EPOCH + nanosecond, "0.0000000010"),
+            (
+                SystemTime::UNIX_EPOCH - std::time::Duration::from_nanos(1_999_999_999),
+                "-2.0000000010",
+            ),
+        ] {
+            assert_eq!(TimeFormat::SinceEpoch.apply(time).unwrap(), expected);
+        }
+    }
+
+    #[test]
     fn test_printf_times() {
         let temp_dir = Builder::new().prefix("example").tempdir().unwrap();
         let temp_dir_path = temp_dir.path().to_string_lossy();
@@ -1220,26 +1691,59 @@ mod tests {
         let file_path = temp_dir.path().join(new_file_name);
         File::create(&file_path).expect("create temp file");
 
-        let mtime = chrono::Local
-            .with_ymd_and_hms(2000, 1, 15, 9, 30, 21)
-            .unwrap()
-            + Duration::nanoseconds(2_000_000);
+        let mtime = jiff::civil::date(2000, 1, 15)
+            .at(9, 30, 21, 2_000_000)
+            .to_zoned(jiff::tz::TimeZone::system())
+            .unwrap();
         filetime::set_file_mtime(
             &file_path,
-            filetime::FileTime::from_unix_time(mtime.timestamp(), mtime.timestamp_subsec_nanos()),
+            filetime::FileTime::from_unix_time(
+                mtime.timestamp().as_second(),
+                mtime.timestamp().subsec_nanosecond() as u32,
+            ),
         )
         .expect("set temp file mtime");
 
         let file_info = get_dir_entry_for(&temp_dir_path, new_file_name);
         let deps = FakeDependencies::new();
 
-        let matcher = Printf::new("%t,%T@,%TF", None).unwrap();
+        let matcher = Printf::new("%t,%T@,%TF,%Tc,%Tx,%Tr", None).unwrap();
         assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
         assert_eq!(
             format!(
-                "Sat Jan 15 09:30:21.0020000000 2000,{}.0020000000,2000-01-15",
-                mtime.timestamp()
+                "Sat Jan 15 09:30:21.0020000000 2000,{}.0020000000,2000-01-15,Sat Jan 15 09:30:21 2000,01/15/00,09:30:21 AM",
+                mtime.timestamp().as_second()
             ),
+            deps.get_output_as_string()
+        );
+    }
+
+    #[test]
+    fn test_printf_ctime_pads_day_with_space() {
+        let temp_dir = Builder::new().prefix("example").tempdir().unwrap();
+        let temp_dir_path = temp_dir.path().to_string_lossy();
+        let new_file_name = "newFile";
+        let file_path = temp_dir.path().join(new_file_name);
+        File::create(&file_path).expect("create temp file");
+
+        let mtime = jiff::civil::date(2000, 1, 2)
+            .at(9, 30, 21, 0)
+            .to_zoned(jiff::tz::TimeZone::system())
+            .unwrap();
+        filetime::set_file_mtime(
+            &file_path,
+            filetime::FileTime::from_unix_time(mtime.timestamp().as_second(), 0),
+        )
+        .expect("set temp file mtime");
+
+        let file_info = get_dir_entry_for(&temp_dir_path, new_file_name);
+        let deps = FakeDependencies::new();
+
+        // like ctime(3): "Jan  2", not "Jan 02"
+        let matcher = Printf::new("%t", None).unwrap();
+        assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+        assert_eq!(
+            "Sun Jan  2 09:30:21.0000000000 2000",
             deps.get_output_as_string()
         );
     }
@@ -1253,20 +1757,26 @@ mod tests {
         File::create(&file_path).expect("create temp file");
 
         // GNU findutils always prints a dot and ten fractional digits, even
-        // for timestamps that fall on a whole second.
+        // for timestamps that fall on a whole second. %TT and %TX do too.
         for (nanos, expected_time) in [
-            (0, "2000-01-15+09:30:21.0000000000"),
-            (500_000_000, "2000-01-15+09:30:21.5000000000"),
+            (
+                0,
+                "2000-01-15+09:30:21.0000000000 09:30:21.0000000000 09:30:21.0000000000",
+            ),
+            (
+                500_000_000,
+                "2000-01-15+09:30:21.5000000000 09:30:21.5000000000 09:30:21.5000000000",
+            ),
         ] {
-            let mtime = chrono::Local
-                .with_ymd_and_hms(2000, 1, 15, 9, 30, 21)
-                .unwrap()
-                + Duration::nanoseconds(nanos);
+            let mtime = jiff::civil::date(2000, 1, 15)
+                .at(9, 30, 21, nanos)
+                .to_zoned(jiff::tz::TimeZone::system())
+                .unwrap();
             filetime::set_file_mtime(
                 &file_path,
                 filetime::FileTime::from_unix_time(
-                    mtime.timestamp(),
-                    mtime.timestamp_subsec_nanos(),
+                    mtime.timestamp().as_second(),
+                    mtime.timestamp().subsec_nanosecond() as u32,
                 ),
             )
             .expect("set temp file mtime");
@@ -1274,7 +1784,7 @@ mod tests {
             let file_info = get_dir_entry_for(&temp_dir_path, new_file_name);
             let deps = FakeDependencies::new();
 
-            let matcher = Printf::new("%T+", None).unwrap();
+            let matcher = Printf::new("%T+ %TT %TX", None).unwrap();
             assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
             assert_eq!(expected_time, deps.get_output_as_string());
         }
@@ -1312,18 +1822,34 @@ mod tests {
 
         let temp_dir = Builder::new().prefix("example").tempdir().unwrap();
         let temp_dir_path = temp_dir.path().to_string_lossy();
-        let new_file_name = "newFile";
-        let file = File::create(temp_dir.path().join(new_file_name)).expect("create temp file");
 
-        let mut perms = file.metadata().unwrap().permissions();
-        perms.set_mode(0o755);
-        file.set_permissions(perms).unwrap();
+        for (mode, expected) in [
+            (0o755, "755 -rwxr-xr-x"),
+            (0o4755, "4755 -rwsr-xr-x"),
+            (0o044, "44 ----r--r--"),
+        ] {
+            let new_file_name = format!("file{mode:o}");
+            let file = File::create(temp_dir.path().join(&new_file_name)).unwrap();
+            let mut perms = file.metadata().unwrap().permissions();
+            perms.set_mode(mode);
+            file.set_permissions(perms).unwrap();
 
-        let file_info = get_dir_entry_for(&temp_dir_path, new_file_name);
-        let deps = FakeDependencies::new();
+            let file_info = get_dir_entry_for(&temp_dir_path, &new_file_name);
+            let deps = FakeDependencies::new();
 
-        let matcher = Printf::new("%m %M", None).unwrap();
-        assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
-        assert_eq!("755 -rwxr-xr-x", deps.get_output_as_string());
+            let matcher = Printf::new("%m %M", None).unwrap();
+            assert!(matcher.matches(&file_info, &mut deps.new_matcher_io()));
+            assert_eq!(expected, deps.get_output_as_string());
+        }
+    }
+    #[test]
+    fn test_time_format_apply() {
+        assert!(FormatString::parse("%TS").is_ok());
+        let now = SystemTime::UNIX_EPOCH;
+        let far_future = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(300_000_000_000);
+        assert!(TimeFormat::Strftime("%Y".to_string())
+            .apply(far_future)
+            .is_err());
+        assert!(TimeFormat::Strftime("%".to_string()).apply(now).is_err());
     }
 }

@@ -2,8 +2,6 @@
 //
 // For the full copyright and license information, please view the LICENSE
 // file that was distributed with this source code.
-
-use chrono::DateTime;
 use std::{
     fs::File,
     io::{stderr, Write},
@@ -44,6 +42,19 @@ pub struct Ls {
 }
 
 impl Ls {
+    fn format_last_modified(metadata: &super::Meta) -> String {
+        metadata
+            .modified()
+            .ok()
+            .and_then(|t| jiff::Timestamp::try_from(t).ok())
+            .map(|ts| {
+                ts.to_zoned(jiff::tz::TimeZone::system())
+                    .strftime("%b %e %H:%M")
+                    .to_string()
+            })
+            .unwrap_or_default()
+    }
+
     pub fn new(output_file: Option<File>) -> Self {
         Self {
             output_file,
@@ -79,35 +90,44 @@ impl Ls {
                 return;
             }
         };
-        let number_of_blocks = {
-            let number_of_blocks = size / 1024;
-            let remainder = number_of_blocks % 4;
-
-            if remainder == 0 {
-                if number_of_blocks == 0 {
-                    4
-                } else {
-                    number_of_blocks
-                }
-            } else {
-                number_of_blocks + (4 - (remainder))
-            }
-        };
+        // st_blocks counts 512-byte units; -ls shows 1 KiB ones
+        let number_of_blocks = metadata.blocks().div_ceil(2);
         let permission = uucore::fs::display_permissions_unix(metadata.mode(), true);
         let hard_links = metadata.nlink();
-        // Fall back to the numeric id when the uid/gid has no passwd/group entry
-        // (unmapped owner) — matching GNU find, which never crashes. uucore::entries
-        // serializes the non-thread-safe getpwuid/getgrgid behind a mutex.
-        let user =
-            uucore::entries::uid2usr(metadata.uid()).unwrap_or_else(|_| metadata.uid().to_string());
-        let group =
-            uucore::entries::gid2grp(metadata.gid()).unwrap_or_else(|_| metadata.gid().to_string());
-        let last_modified = {
-            let system_time = metadata.modified().unwrap();
-            let now_utc: DateTime<chrono::Utc> = system_time.into();
-            now_utc.format("%b %e %H:%M")
+        let user = super::names::user_name(metadata.uid());
+        let group = super::names::group_name(metadata.gid());
+        // Device nodes show their major and minor numbers in the size column.
+        let rdev = match metadata.file_type() {
+            super::FileType::CharDevice | super::FileType::BlockDevice => {
+                use std::os::unix::fs::MetadataExt;
+                match metadata {
+                    super::Meta::Std(metadata) => Some(metadata.rdev()),
+                    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+                    super::Meta::Vfs(_) => std::fs::metadata(file_info.path())
+                        .ok()
+                        .map(|metadata| metadata.rdev()),
+                }
+            }
+            _ => None,
         };
-        let path = file_info.path().to_string_lossy();
+        let size = if let Some(rdev) = rdev {
+            let rdev = rdev as uucore::libc::dev_t;
+            format!(
+                "{:>3}, {:>3}",
+                uucore::libc::major(rdev),
+                uucore::libc::minor(rdev)
+            )
+        } else {
+            size.to_string()
+        };
+        let last_modified = Self::format_last_modified(metadata);
+        let mut path = file_info.path().to_string_lossy().into_owned();
+        if file_info.file_type().is_symlink() {
+            if let Ok(target) = std::fs::read_link(file_info.path()) {
+                path.push_str(" -> ");
+                path.push_str(&target.to_string_lossy());
+            }
+        }
 
         match writeln!(
             out,
@@ -176,11 +196,7 @@ impl Ls {
         let hard_links = 0;
         let user = 0;
         let group = 0;
-        let last_modified = {
-            let system_time = metadata.modified().unwrap();
-            let now_utc: DateTime<chrono::Utc> = system_time.into();
-            now_utc.format("%b %e %H:%M")
-        };
+        let last_modified = Self::format_last_modified(metadata);
         let path = file_info.path().to_string_lossy();
 
         match writeln!(

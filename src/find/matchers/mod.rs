@@ -16,6 +16,8 @@ mod lname;
 mod logical_matchers;
 mod ls;
 mod name;
+#[cfg(unix)]
+mod names;
 mod path;
 mod perm;
 mod printer;
@@ -54,12 +56,11 @@ use self::size::SizeMatcher;
 use self::stat::{InodeMatcher, LinksMatcher};
 use self::time::{
     FileAgeRangeMatcher, FileTimeMatcher, FileTimeType, NewerMatcher, NewerOptionMatcher,
-    NewerOptionType, NewerTimeMatcher,
+    NewerOptionType, NewerTimeMatcher, UsedMatcher,
 };
 use self::type_matcher::{TypeMatcher, XtypeMatcher};
 use self::user::{NoUserMatcher, UserMatcher};
 use ::regex::Regex;
-use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, Utc};
 use fs::FileSystemMatcher;
 use ls::Ls;
 use std::{
@@ -150,17 +151,45 @@ pub struct MatcherIO<'a> {
     should_skip_dir: bool,
     exit_code: i32,
     quit: bool,
+    ignore_readdir_race: bool,
+    /// The starting point as supplied for this walk.
+    starting_point: Option<&'a Path>,
     deps: &'a dyn Dependencies,
 }
 
-impl MatcherIO<'_> {
-    pub fn new(deps: &dyn Dependencies) -> MatcherIO<'_> {
-        MatcherIO {
+impl<'a> MatcherIO<'a> {
+    pub fn new(deps: &'a dyn Dependencies) -> Self {
+        Self {
             should_skip_dir: false,
             exit_code: 0,
             quit: false,
+            ignore_readdir_race: false,
+            starting_point: None,
             deps,
         }
+    }
+
+    pub(super) fn for_walk(
+        deps: &'a dyn Dependencies,
+        starting_point: &'a Path,
+        config: &Config,
+    ) -> Self {
+        Self {
+            starting_point: Some(starting_point),
+            ignore_readdir_race: config.ignore_readdir_race,
+            ..Self::new(deps)
+        }
+    }
+
+    pub fn set_ignore_readdir_race(&mut self, ignore: bool) {
+        self.ignore_readdir_race = ignore;
+    }
+
+    /// Whether -ignore_readdir_race is in effect, i.e. a file that vanished
+    /// after its name was read from the directory is not an error.
+    #[must_use]
+    pub fn ignore_readdir_race(&self) -> bool {
+        self.ignore_readdir_race
     }
 
     pub fn mark_current_dir_to_be_skipped(&mut self) {
@@ -204,9 +233,9 @@ impl MatcherIO<'_> {
     }
 }
 
-/// Handles failed writes to standard output for `-ls` and `-printf`. A closed
-/// pipe ends the walk; any other error is reported once for the whole command
-/// and makes find exit with status 1.
+/// Handles failed writes to standard output. A closed pipe ends the walk; any
+/// other error is reported once for the whole command and makes find exit with
+/// status 1.
 #[derive(Clone, Default)]
 pub(crate) struct StdoutErrors {
     reported: Rc<Cell<bool>>,
@@ -335,13 +364,27 @@ pub fn build_top_level_matcher(
     args: &[&str],
     config: &mut Config,
 ) -> Result<Box<dyn Matcher>, Box<dyn Error>> {
-    let (_, top_level_matcher) = (build_matcher_tree(args, config, 0, None))?;
+    let mut regex_type = RegexType::default();
+    let (_, top_level_matcher) = build_matcher_tree(args, config, &mut regex_type, 0, None)?;
+
+    // -delete turns on -depth, under which -prune does nothing, so a -prune
+    // meant to protect a directory from -delete would silently not.
+    if config.uses_delete && config.uses_prune && !config.explicit_depth {
+        return Err(From::from(
+            "The -delete action automatically turns on -depth, but -prune does nothing when \
+             -depth is in effect.  If you want to carry on anyway, just explicitly use the \
+             -depth option.",
+        ));
+    }
 
     // if the matcher doesn't have any side-effects, then we default to printing
     if !top_level_matcher.has_side_effects() {
         let mut new_and_matcher = AndMatcherBuilder::new();
         new_and_matcher.new_and_condition(top_level_matcher);
-        new_and_matcher.new_and_condition(Printer::new(PrintDelimiter::Newline, None));
+        new_and_matcher.new_and_condition(
+            Printer::new(PrintDelimiter::Newline, None)
+                .with_stdout_errors(config.stdout_errors.clone()),
+        );
         return Ok(new_and_matcher.build());
     }
     Ok(top_level_matcher)
@@ -414,45 +457,18 @@ fn convert_arg_to_comparable_value_and_suffix(
     )))
 }
 
-/// This is a function that converts a specific string format into a timestamp.
-/// It allows converting a time string of
-/// "(week abbreviation) (date), (year) (time)" to a Unix timestamp.
-/// such as: "jan 01, 2025 00:00:01" -> 1735689601000
-/// When (time) is not provided, it will be automatically filled in as 00:00:00
-/// such as: "jan 01, 2025" = "jan 01, 2025 00:00:00" -> 1735689600000
+/// Parses a `-newerXt` date in `date -d` syntax, in local time, to Unix milliseconds.
 fn parse_date_str_to_timestamps(date_str: &str) -> Option<i64> {
-    if let Ok(datetime) = NaiveDateTime::parse_from_str(date_str, "%Y-%m-%d %H:%M:%S") {
-        return Some(datetime.and_utc().timestamp_millis());
-    }
-    if let Ok(date) = NaiveDate::parse_from_str(date_str, "%Y-%m-%d") {
-        return Some(date.and_hms_opt(0, 0, 0)?.and_utc().timestamp_millis());
-    }
-
-    let regex_pattern =
-        r"^(?P<month_day>\w{3} \d{2})?(?:, (?P<year>\d{4}))?(?: (?P<time>\d{2}:\d{2}:\d{2}))?$";
-    let re = Regex::new(regex_pattern);
-
-    if let Some(captures) = re.ok()?.captures(date_str) {
-        let now = Utc::now();
-        let month_day = captures
-            .get(1)
-            .map_or(format!("{} {}", now.format("%b"), now.format("%d")), |m| {
-                m.as_str().to_string()
-            });
-        // If no year input.
-        let year = match captures.get(2) {
-            Some(m) => m.as_str().parse().ok()?,
-            None => now.year(),
-        };
-        // If the user does not enter a specific time, it will be filled with 0
-        let time_str = captures.get(3).map_or("00:00:00", |m| m.as_str());
-        let date_time_str = format!("{month_day}, {year} {time_str}");
-        let datetime = NaiveDateTime::parse_from_str(&date_time_str, "%b %d, %Y %H:%M:%S").ok()?;
-        let utc_datetime = DateTime::<Utc>::from_naive_utc_and_offset(datetime, Utc);
-        Some(utc_datetime.timestamp_millis())
+    // An empty string is the start of today, like GNU find.
+    let date_str = if date_str.is_empty() {
+        "00:00"
     } else {
-        None
-    }
+        date_str
+    };
+    let zoned = parse_datetime::parse_datetime(date_str)
+        .ok()?
+        .into_zoned()?;
+    Some(zoned.timestamp().as_millisecond())
 }
 
 /// This function implements the function of matching substrings of
@@ -498,11 +514,27 @@ fn parse_str_to_newer_args(input: &str) -> Option<(String, String)> {
     }
 }
 
-/// Creates a file if it doesn't exist.
-/// If it does exist, it will be overwritten.
-fn get_or_create_file(path: &str) -> Result<File, Box<dyn Error>> {
-    let file = File::create(path)?;
-    Ok(file)
+/// Opens (creating or truncating) the output file of `-fprint` and friends.
+/// `/dev/stdout` and `/dev/stderr` reuse the real streams, `None` means stdout.
+fn get_or_create_file(path: &str) -> Result<Option<File>, Box<dyn Error>> {
+    if path == "/dev/stdout" {
+        return Ok(None);
+    }
+    if path == "/dev/stderr" {
+        #[cfg(unix)]
+        let handle = {
+            use std::os::fd::AsFd;
+            std::io::stderr().as_fd().try_clone_to_owned()?
+        };
+        #[cfg(windows)]
+        let handle = {
+            use std::os::windows::io::AsHandle;
+            std::io::stderr().as_handle().try_clone_to_owned()?
+        };
+        #[cfg(any(unix, windows))]
+        return Ok(Some(handle.into()));
+    }
+    Ok(Some(File::create(path)?))
 }
 
 /// What a predicate or operator on the command line resolves to. The parser
@@ -533,6 +565,7 @@ enum Predicate {
     Newer,
     Time(FileTimeType),
     Min(FileTimeType),
+    Used,
     Size,
     Empty,
     Exec,
@@ -560,6 +593,8 @@ enum Predicate {
     Follow,
     DayStart,
     NoLeaf,
+    IgnoreReaddirRace,
+    NoIgnoreReaddirRace,
     Depth,
     Mount,
     Sorted,
@@ -609,6 +644,7 @@ const PREDICATES: &[(&str, Predicate)] = &[
     ("-amin", Predicate::Min(FileTimeType::Accessed)),
     ("-cmin", Predicate::Min(FileTimeType::Changed)),
     ("-mmin", Predicate::Min(FileTimeType::Modified)),
+    ("-used", Predicate::Used),
     ("-size", Predicate::Size),
     ("-empty", Predicate::Empty),
     ("-exec", Predicate::Exec),
@@ -641,6 +677,8 @@ const PREDICATES: &[(&str, Predicate)] = &[
     ("-follow", Predicate::Follow),
     ("-daystart", Predicate::DayStart),
     ("-noleaf", Predicate::NoLeaf),
+    ("-ignore_readdir_race", Predicate::IgnoreReaddirRace),
+    ("-noignore_readdir_race", Predicate::NoIgnoreReaddirRace),
     ("-d", Predicate::Depth),
     ("-depth", Predicate::Depth),
     ("-mount", Predicate::Mount),
@@ -702,15 +740,17 @@ fn missing_operand_error(args: &[&str], index: usize) -> ParseError {
 /// `open_bracket` is the index of the '(' this call is parsing the contents of,
 /// or `None` at the top level. It doubles as the "a ')' is expected" flag and
 /// lets an unclosed bracket be pointed at in the error.
+///
+/// `regex_type` is shared across recursive calls because `-regextype` affects
+/// all subsequent regex tests, regardless of parentheses.
 fn build_matcher_tree(
     args: &[&str],
     config: &mut Config,
+    regex_type: &mut RegexType,
     arg_index: usize,
     mut open_bracket: Option<usize>,
 ) -> Result<(usize, Box<dyn Matcher>), Box<dyn Error>> {
     let mut top_level_matcher = ListMatcherBuilder::new();
-
-    let mut regex_type = regex::RegexType::default();
 
     // can't use getopts for a variety or reasons:
     // order of arguments is important
@@ -718,10 +758,26 @@ fn build_matcher_tree(
     // multiple-character flags don't start with a double dash
     let mut i = arg_index;
     let mut invert_next_matcher = false;
+    // Whether a token other than `-files0-from` came before, for GNU's error
+    // on a `)` that starts the expression.
+    let mut seen_expression_token = false;
     while i < args.len() {
-        let possible_submatcher = match lookup_predicate(args[i]) {
-            Predicate::Print => Some(Printer::new(PrintDelimiter::Newline, None).into_box()),
-            Predicate::Print0 => Some(Printer::new(PrintDelimiter::Null, None).into_box()),
+        let predicate = lookup_predicate(args[i]);
+        let starts_expression = !seen_expression_token;
+        if !matches!(predicate, Predicate::Files0From) {
+            seen_expression_token = true;
+        }
+        let possible_submatcher = match predicate {
+            Predicate::Print => Some(
+                Printer::new(PrintDelimiter::Newline, None)
+                    .with_stdout_errors(config.stdout_errors.clone())
+                    .into_box(),
+            ),
+            Predicate::Print0 => Some(
+                Printer::new(PrintDelimiter::Null, None)
+                    .with_stdout_errors(config.stdout_errors.clone())
+                    .into_box(),
+            ),
             Predicate::Printf => {
                 if i >= args.len() - 1 {
                     return Err(missing_argument_error(args, i).into());
@@ -740,7 +796,11 @@ fn build_matcher_tree(
                 i += 1;
 
                 let file = get_or_create_file(args[i])?;
-                Some(Printer::new(PrintDelimiter::Newline, Some(file)).into_box())
+                Some(
+                    Printer::new(PrintDelimiter::Newline, file)
+                        .with_stdout_errors(config.stdout_errors.clone())
+                        .into_box(),
+                )
             }
             Predicate::Fprintf => {
                 if i + 2 >= args.len() {
@@ -754,7 +814,11 @@ fn build_matcher_tree(
                 let file = get_or_create_file(args[i])?;
                 let output_path = PathBuf::from(args[i]);
                 i += 1;
-                Some(Printf::new(args[i], Some((file, output_path)))?.into_box())
+                Some(
+                    Printf::new(args[i], file.map(|file| (file, output_path)))?
+                        .with_stdout_errors(config.stdout_errors.clone())
+                        .into_box(),
+                )
             }
             Predicate::Fprint0 => {
                 if i >= args.len() - 1 {
@@ -763,7 +827,11 @@ fn build_matcher_tree(
                 i += 1;
 
                 let file = get_or_create_file(args[i])?;
-                Some(Printer::new(PrintDelimiter::Null, Some(file)).into_box())
+                Some(
+                    Printer::new(PrintDelimiter::Null, file)
+                        .with_stdout_errors(config.stdout_errors.clone())
+                        .into_box(),
+                )
             }
             Predicate::Ls => Some(
                 Ls::new(None)
@@ -777,7 +845,11 @@ fn build_matcher_tree(
                 i += 1;
 
                 let file = get_or_create_file(args[i])?;
-                Some(Ls::new(Some(file)).into_box())
+                Some(
+                    Ls::new(file)
+                        .with_stdout_errors(config.stdout_errors.clone())
+                        .into_box(),
+                )
             }
             Predicate::True => Some(TrueMatcher.into_box()),
             Predicate::False => Some(FalseMatcher.into_box()),
@@ -808,7 +880,7 @@ fn build_matcher_tree(
                     return Err(missing_argument_error(args, i).into());
                 }
                 i += 1;
-                regex_type = regex::RegexType::from_str(args[i])?;
+                *regex_type = RegexType::from_str(args[i])?;
                 Some(TrueMatcher.into_box())
             }
             Predicate::Regex => {
@@ -816,14 +888,14 @@ fn build_matcher_tree(
                     return Err(missing_argument_error(args, i).into());
                 }
                 i += 1;
-                Some(RegexMatcher::new(regex_type, args[i], false)?.into_box())
+                Some(RegexMatcher::new(*regex_type, args[i], false)?.into_box())
             }
             Predicate::Iregex => {
                 if i >= args.len() - 1 {
                     return Err(missing_argument_error(args, i).into());
                 }
                 i += 1;
-                Some(RegexMatcher::new(regex_type, args[i], true)?.into_box())
+                Some(RegexMatcher::new(*regex_type, args[i], true)?.into_box())
             }
             Predicate::Type => {
                 if i >= args.len() - 1 {
@@ -849,6 +921,7 @@ fn build_matcher_tree(
             Predicate::Delete => {
                 // -delete implicitly requires -depth
                 config.depth_first = true;
+                config.uses_delete = true;
                 Some(DeleteMatcher::new().into_box())
             }
             Predicate::Newer => {
@@ -876,6 +949,14 @@ fn build_matcher_tree(
                     FileAgeRangeMatcher::new(file_time_type, minutes, config.today_start)
                         .into_box(),
                 )
+            }
+            Predicate::Used => {
+                if i >= args.len() - 1 {
+                    return Err(missing_argument_error(args, i).into());
+                }
+                let days = convert_arg_to_comparable_value(args[i], args[i + 1])?;
+                i += 1;
+                Some(UsedMatcher::new(days).into_box())
             }
             Predicate::Size => {
                 if i >= args.len() - 1 {
@@ -1071,7 +1152,10 @@ fn build_matcher_tree(
                 i += 1;
                 Some(PermMatcher::new(args[i])?.into_box())
             }
-            Predicate::Prune => Some(PruneMatcher::new().into_box()),
+            Predicate::Prune => {
+                config.uses_prune = true;
+                Some(PruneMatcher::new().into_box())
+            }
             Predicate::Quit => Some(QuitMatcher.into_box()),
             Predicate::Writable => Some(AccessMatcher::Writable.into_box()),
             Predicate::Not => {
@@ -1110,12 +1194,22 @@ fn build_matcher_tree(
             }
             Predicate::OpenParen => {
                 let (new_arg_index, sub_matcher) =
-                    build_matcher_tree(args, config, i + 1, Some(i))?;
+                    build_matcher_tree(args, config, regex_type, i + 1, Some(i))?;
                 i = new_arg_index;
                 Some(sub_matcher)
             }
             Predicate::CloseParen => {
                 let Some(open_bracket_index) = open_bracket else {
+                    // Only possible without starting points (`-files0-from`): GNU
+                    // find wants an expression before a leading `)`.
+                    if starts_expression {
+                        return Err(ParseError::new(
+                            "invalid expression: expected expression before closing parentheses ')'.",
+                        )
+                        .at(i)
+                        .with_label("no expression before this")
+                        .into());
+                    }
                     return Err(ParseError::new("you have too many ')'")
                         .at(i)
                         .with_label("no matching '(' before this")
@@ -1158,9 +1252,21 @@ fn build_matcher_tree(
                 config.no_leaf_dirs = true;
                 Some(TrueMatcher.into_box())
             }
+            Predicate::IgnoreReaddirRace => {
+                // Like GNU find, this is a global option: it applies to the
+                // whole expression wherever it appears, and the last of
+                // -ignore_readdir_race and -noignore_readdir_race wins.
+                config.ignore_readdir_race = true;
+                Some(TrueMatcher.into_box())
+            }
+            Predicate::NoIgnoreReaddirRace => {
+                config.ignore_readdir_race = false;
+                Some(TrueMatcher.into_box())
+            }
             Predicate::Depth => {
                 // TODO add warning if it appears after actual testing criterion
                 config.depth_first = true;
+                config.explicit_depth = true;
                 Some(TrueMatcher.into_box())
             }
             Predicate::Mount => {
@@ -2087,37 +2193,67 @@ mod tests {
 
     #[test]
     fn parse_date_str_to_timestamps_test() {
-        let full_date_timestamps = parse_date_str_to_timestamps("jan 01, 2025 00:00:01").unwrap();
-        assert!(full_date_timestamps.to_string().contains("1735689601000"));
+        // Dates without a zone are local time, as in GNU find.
+        let local = |y, m, d, h, min, sec| {
+            jiff::civil::date(y, m, d)
+                .at(h, min, sec, 0)
+                .to_zoned(jiff::tz::TimeZone::system())
+                .unwrap()
+                .timestamp()
+                .as_millisecond()
+        };
 
-        let not_include_time_date_timestamps =
-            parse_date_str_to_timestamps("jan 01, 2025").unwrap();
-        assert!(not_include_time_date_timestamps
-            .to_string()
-            .contains("1735689600000"));
+        assert_eq!(
+            parse_date_str_to_timestamps("jan 01, 2025 00:00:01"),
+            Some(local(2025, 1, 1, 0, 0, 1))
+        );
+        assert_eq!(
+            parse_date_str_to_timestamps("jan 01, 2025"),
+            Some(local(2025, 1, 1, 0, 0, 0))
+        );
 
-        // pass if return current time.
-        let none_date_timestamps = parse_date_str_to_timestamps("");
-        let now_but_zero_hour_min_sec = Utc::now()
-            .date_naive()
-            .and_hms_opt(0, 0, 0)
+        // An empty string is the start of today.
+        let today = jiff::Zoned::now().date();
+        let expected = today
+            .at(0, 0, 0, 0)
+            .to_zoned(jiff::tz::TimeZone::system())
             .unwrap()
-            .and_utc()
-            .timestamp_millis();
-        assert_eq!(none_date_timestamps, Some(now_but_zero_hour_min_sec));
+            .timestamp()
+            .as_millisecond();
+        assert_eq!(parse_date_str_to_timestamps(""), Some(expected));
 
         // A year of non-ASCII decimal digits must be rejected, not panic.
         assert_eq!(parse_date_str_to_timestamps("jan 01, ٠٠٠٠"), None);
+        assert_eq!(parse_date_str_to_timestamps("not a date"), None);
 
         // ISO 8601 date and date-time, as accepted by GNU find.
         assert_eq!(
             parse_date_str_to_timestamps("2025-01-01"),
-            Some(1_735_689_600_000)
+            Some(local(2025, 1, 1, 0, 0, 0))
         );
         assert_eq!(
             parse_date_str_to_timestamps("2025-01-01 00:00:01"),
-            Some(1_735_689_601_000)
+            Some(local(2025, 1, 1, 0, 0, 1))
         );
+        assert_eq!(
+            parse_date_str_to_timestamps("2025-01-01T00:00"),
+            Some(local(2025, 1, 1, 0, 0, 0))
+        );
+
+        // Other `date -d` forms.
+        assert_eq!(
+            parse_date_str_to_timestamps("@1735689600"),
+            Some(1_735_689_600_000)
+        );
+        assert_eq!(
+            parse_date_str_to_timestamps("2025-01-01 10:00 +0000"),
+            Some(1_735_725_600_000)
+        );
+        assert_eq!(
+            parse_date_str_to_timestamps("1 Jan 2025"),
+            Some(local(2025, 1, 1, 0, 0, 0))
+        );
+        assert!(parse_date_str_to_timestamps("yesterday").is_some());
     }
 
     #[test]

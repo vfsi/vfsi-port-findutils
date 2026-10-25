@@ -59,10 +59,6 @@ impl Matcher for NoUserMatcher {
     fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
         use nix::unistd::Uid;
 
-        if file_info.path().is_symlink() {
-            return false;
-        }
-
         let Ok(metadata) = file_info.metadata() else {
             return true;
         };
@@ -91,7 +87,6 @@ mod tests {
     fn test_user_matcher() {
         use crate::find::matchers::{tests::get_dir_entry_for, user::UserMatcher, Matcher};
         use crate::find::tests::FakeDependencies;
-        use chrono::Local;
         use nix::unistd::{Uid, User};
         use std::fs::File;
         use tempfile::Builder;
@@ -116,7 +111,7 @@ mod tests {
         );
 
         // Testing a non-existent group name
-        let time_string = Local::now().format("%Y%m%d%H%M%S").to_string();
+        let time_string = jiff::Zoned::now().strftime("%Y%m%d%H%M%S").to_string();
         let matcher = UserMatcher::from_user_name(time_string.as_str());
         assert!(
             matcher.is_none(),
