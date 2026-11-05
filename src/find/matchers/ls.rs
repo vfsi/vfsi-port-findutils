@@ -77,7 +77,27 @@ impl Ls {
     ) {
         let metadata = file_info.metadata().unwrap();
 
-        let inode_number = metadata.ino();
+        let (inode_number, nlink, uid, gid, mode, blocks) = match (|| -> std::io::Result<_> {
+            Ok((
+                metadata.ino()?,
+                metadata.nlink()?,
+                metadata.uid()?,
+                metadata.gid()?,
+                metadata.mode()?,
+                metadata.blocks()?,
+            ))
+        })() {
+            Ok(values) => values,
+            Err(error) => {
+                let _ = writeln!(
+                    &mut stderr(),
+                    "Error getting metadata for {}: {error}",
+                    file_info.path().display()
+                );
+                matcher_io.set_exit_code(1);
+                return;
+            }
+        };
         let size = match metadata.size() {
             Ok(size) => size,
             Err(error) => {
@@ -90,15 +110,21 @@ impl Ls {
                 return;
             }
         };
-        let number_of_blocks = {
-            let number_of_blocks = size / 1024;
-            let remainder = number_of_blocks % 4;
-
-            if remainder == 0 {
-                if number_of_blocks == 0 {
-                    4
-                } else {
-                    number_of_blocks
+        // st_blocks counts 512-byte units; -ls shows 1 KiB ones
+        let number_of_blocks = blocks.div_ceil(2);
+        let permission = uucore::fs::display_permissions_unix(mode, true);
+        let user = super::names::user_name(uid);
+        let group = super::names::group_name(gid);
+        // Device nodes show their major and minor numbers in the size column.
+        let rdev = match metadata.file_type() {
+            super::FileType::CharDevice | super::FileType::BlockDevice => {
+                use std::os::unix::fs::MetadataExt;
+                match metadata {
+                    super::Meta::Std(metadata) => Some(metadata.rdev()),
+                    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+                    super::Meta::Vfs(_) => std::fs::metadata(file_info.path())
+                        .ok()
+                        .map(|metadata| metadata.rdev()),
                 }
             } else {
                 number_of_blocks + (4 - (remainder))
@@ -134,7 +160,7 @@ impl Ls {
             inode_number,
             number_of_blocks,
             permission,
-            hard_links,
+            nlink,
             user,
             group,
             size,
