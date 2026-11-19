@@ -150,6 +150,12 @@ fn render_path(typed: &Path, vroot: &Path, path: &Path) -> vnfs::Result<PathBuf>
     let relative = path
         .strip_prefix(vroot)
         .map_err(|_| std::io::Error::from_raw_os_error(uucore::libc::EINVAL))?;
+    if relative
+        .components()
+        .any(|part| matches!(part, std::path::Component::ParentDir))
+    {
+        return Err(std::io::Error::from_raw_os_error(uucore::libc::EINVAL));
+    }
     Ok(if relative.as_os_str().is_empty() {
         typed.to_path_buf()
     } else {
@@ -166,6 +172,27 @@ mod tests {
             path.display()
         );
     }
+    #[test]
+    fn rendered_paths_preserve_the_operand_and_stay_below_the_walk_root() {
+        use std::os::unix::ffi::OsStrExt;
+        let typed = Path::new("./alias");
+        let root = Path::new("/tree");
+        assert_eq!(
+            render_path(typed, root, root).unwrap().as_os_str(),
+            "./alias"
+        );
+        let name = std::ffi::OsStr::from_bytes(b"name-\xff");
+        assert_eq!(
+            render_path(typed, root, &root.join(name))
+                .unwrap()
+                .as_os_str(),
+            typed.join(name).as_os_str()
+        );
+        for malformed in ["/tree-sibling/file", "/tree/../outside"] {
+            assert!(render_path(typed, root, Path::new(malformed)).is_err());
+        }
+    }
+
     #[test]
     fn directory_operand_discovers_its_mount_but_symlink_stays_on_parent() {
         let root = tempfile::tempdir().unwrap();
