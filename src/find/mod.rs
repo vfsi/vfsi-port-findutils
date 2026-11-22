@@ -30,6 +30,12 @@ pub struct Config {
     uses_prune: bool,
     /// Whether the expression uses -delete.
     uses_delete: bool,
+    /// Whether the expression executes a command or writes output to a named file.
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    may_modify_files: bool,
+    /// Whether the expression has an action that writes to stdout.
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    uses_stdout: bool,
     min_depth: usize,
     max_depth: usize,
     sorted_output: bool,
@@ -56,6 +62,10 @@ impl Default for Config {
             explicit_depth: false,
             uses_prune: false,
             uses_delete: false,
+            #[cfg(all(target_os = "linux", feature = "vnfs"))]
+            may_modify_files: false,
+            #[cfg(all(target_os = "linux", feature = "vnfs"))]
+            uses_stdout: false,
             min_depth: 0,
             max_depth: usize::MAX,
             sorted_output: false,
@@ -79,6 +89,10 @@ impl Default for Config {
 /// might want to fake out for unit tests.
 pub trait Dependencies {
     fn get_output(&self) -> &RefCell<dyn Write>;
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    fn standard_streams_use_regular_file(&self, _include_stdout: bool) -> bool {
+        false
+    }
     fn now(&self) -> SystemTime;
     /// Write `prompt` to stderr and return whether the user's response is
     /// affirmative (starts with 'y' or 'Y').
@@ -131,6 +145,16 @@ impl Default for StandardDependencies {
 impl Dependencies for StandardDependencies {
     fn get_output(&self) -> &RefCell<dyn Write> {
         self.output.as_ref()
+    }
+
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    fn standard_streams_use_regular_file(&self, include_stdout: bool) -> bool {
+        use nix::libc::{S_IFMT, S_IFREG};
+        use nix::sys::stat::{fstat, FileStat};
+
+        let is_regular = |stat: FileStat| stat.st_mode & S_IFMT == S_IFREG;
+        (include_stdout && fstat(stdout()).is_ok_and(is_regular))
+            || fstat(stderr()).is_ok_and(is_regular)
     }
 
     fn now(&self) -> SystemTime {
@@ -412,8 +436,9 @@ fn process_dir(
             );
         }
     } else if vnfs::is_enabled() {
-        if vnfs::supports(config) {
-            if let Some(result) = process_vfsi(dir, config, deps, matcher, quit) {
+        let fields = matcher.metadata_fields();
+        if vnfs::supports(config, deps, fields) {
+            if let Some(result) = process_vfsi(dir, config, deps, matcher, quit, fields) {
                 return result;
             }
             if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
@@ -485,13 +510,14 @@ fn process_vfsi(
     deps: &dyn Dependencies,
     matcher: &dyn matchers::Matcher,
     quit: &mut bool,
+    fields: ::vnfs::directory::Attributes,
 ) -> Option<i32> {
     let mut driver = MatcherDriver::new(deps, dir.as_ref(), config, matcher, quit);
     let mut traversal_errors = false;
     let result = vnfs::visit(
         dir,
         config,
-        matcher.metadata_fields(),
+        fields,
         |entry| match driver.visit(&entry) {
             EntryDecision::Stop => ::vnfs::directory::WalkControl::Stop,
             EntryDecision::Prune => ::vnfs::directory::WalkControl::SkipSubtree,

@@ -656,7 +656,7 @@ fn format_directive<'entry>(
         FormatDirective::Group { .. } => "0".into(),
         #[cfg(unix)]
         FormatDirective::Group { as_name } => {
-            let gid = meta()?.gid()?;
+            let gid = file_info.gid()?;
             if *as_name {
                 super::names::group_name(gid)
             } else {
@@ -766,7 +766,7 @@ fn format_directive<'entry>(
         FormatDirective::User { .. } => "0".into(),
         #[cfg(unix)]
         FormatDirective::User { as_name } => {
-            let uid = meta()?.uid()?;
+            let uid = file_info.uid()?;
             if *as_name {
                 super::names::user_name(uid)
             } else {

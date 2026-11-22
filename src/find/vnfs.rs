@@ -1,19 +1,29 @@
 //! Incremental VFSI traversal. Pruning runs before reading a directory;
 //! once matching has begun, failures never replay side effects via walkdir.
 use super::matchers::WalkEntry;
-use super::{Config, Follow};
+use super::{Config, Dependencies, Follow};
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 use vnfs::directory::{Attributes, DepthLimit, WalkControl, WalkEventKind, WalkOptions};
-use vnfs::files::{Vfsi, VfsiExt};
-use vnfs::nfs::mount::NfsMountSession;
+use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
+use vnfs::nfs::NfsBuilder;
 use vnfs::posix::Posix;
 
 pub fn is_enabled() -> bool {
     matches!(std::env::var("VNFS_IMPL").as_deref(), Ok("dummy" | "nfs"))
 }
-pub fn supports(config: &Config) -> bool {
-    config.follow == Follow::Never && !config.same_file_system
+pub fn supports(config: &Config, deps: &dyn Dependencies, fields: Attributes) -> bool {
+    // A regular stdout or stderr file can alias an entry via a hard link.
+    // Output and diagnostics can change fields already cached by VFSI.
+    let may_read_written_metadata = fields
+        .intersects(Attributes::SIZE | Attributes::BLOCKS | Attributes::CTIME | Attributes::MTIME);
+    config.follow == Follow::Never
+        && !config.same_file_system
+        && !config.uses_delete
+        && !config.may_modify_files
+        && !config.interactive_exec
+        && !(may_read_written_metadata
+            && deps.standard_streams_use_regular_file(config.uses_stdout))
 }
 
 pub fn visit(
@@ -25,9 +35,11 @@ pub fn visit(
 ) -> Option<vnfs::Result<()>> {
     let typed = Path::new(dir);
     let (base, vroot) = mount_operand(typed)?;
+    // Find's CLI depth is independent of the VFSI default depth budget.
+    let limits = ResourceLimits::default().with_max_walk_depth(DepthLimit::unlimited());
     match std::env::var("VNFS_IMPL").as_deref() {
         Ok("dummy") => Some(visit_backend(
-            &Posix::new(&base).ok()?,
+            &Posix::new(&base).ok()?.with_limits(limits),
             typed,
             &vroot,
             config,
@@ -36,7 +48,11 @@ pub fn visit(
             on_error,
         )),
         Ok("nfs") => Some(visit_backend(
-            NfsMountSession::from_mount(&base).ok()?.fs(),
+            &NfsBuilder::from_mount(&base)
+                .ok()?
+                .limits(limits)
+                .connect()
+                .ok()?,
             typed,
             &vroot,
             config,

@@ -379,6 +379,10 @@ pub fn build_top_level_matcher(
 
     // if the matcher doesn't have any side-effects, then we default to printing
     if !top_level_matcher.has_side_effects() {
+        #[cfg(all(target_os = "linux", feature = "vnfs"))]
+        {
+            config.uses_stdout = true;
+        }
         let mut new_and_matcher = AndMatcherBuilder::new();
         new_and_matcher.new_and_condition(top_level_matcher);
         new_and_matcher.new_and_condition(
@@ -763,6 +767,24 @@ fn build_matcher_tree(
     let mut seen_expression_token = false;
     while i < args.len() {
         let predicate = lookup_predicate(args[i]);
+        #[cfg(all(target_os = "linux", feature = "vnfs"))]
+        if matches!(
+            predicate,
+            Predicate::Exec
+                | Predicate::Fprint
+                | Predicate::Fprint0
+                | Predicate::Fprintf
+                | Predicate::Fls
+        ) {
+            config.may_modify_files = true;
+        }
+        #[cfg(all(target_os = "linux", feature = "vnfs"))]
+        if matches!(
+            predicate,
+            Predicate::Print | Predicate::Print0 | Predicate::Printf | Predicate::Ls
+        ) {
+            config.uses_stdout = true;
+        }
         let starts_expression = !seen_expression_token;
         if !matches!(predicate, Predicate::Files0From) {
             seen_expression_token = true;

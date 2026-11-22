@@ -40,10 +40,7 @@ impl UserMatcher {
 impl Matcher for UserMatcher {
     #[cfg(unix)]
     fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
-        match file_info
-            .metadata()
-            .and_then(|m| m.uid().map_err(super::entry::WalkError::from))
-        {
+        match file_info.uid() {
             Ok(value) => self.uid.matches(value.into()),
             Err(_) => false,
         }
@@ -62,12 +59,8 @@ impl Matcher for NoUserMatcher {
     fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
         use nix::unistd::Uid;
 
-        let Ok(metadata) = file_info.metadata() else {
-            return true;
-        };
-
-        let Ok(value) = metadata.uid() else {
-            return false;
+        let Ok(value) = file_info.uid() else {
+            return file_info.metadata().is_err();
         };
         let Ok(uid) = User::from_uid(Uid::from_raw(value)) else {
             return true;
