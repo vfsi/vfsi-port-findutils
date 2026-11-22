@@ -801,6 +801,19 @@ impl Printf {
         self
     }
 
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    pub(super) fn observes_atime(&self) -> bool {
+        self.format.components.iter().any(|component| {
+            matches!(
+                component,
+                FormatComponent::Directive {
+                    directive: FormatDirective::AccessTime(_),
+                    ..
+                }
+            )
+        })
+    }
+
     fn print(
         &self,
         file_info: &WalkEntry,

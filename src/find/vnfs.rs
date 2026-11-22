@@ -27,6 +27,9 @@ pub fn supports(config: &Config, deps: &dyn Dependencies, fields: Attributes) ->
         && !config.uses_delete
         && !config.may_modify_files
         && !config.interactive_exec
+        // Directory scans and matcher operations such as read_link can
+        // update atime after the listing snapshot. Birth time also lacks a VFS field.
+        && !config.needs_native_timestamps
         && !(may_read_written_metadata
             && deps.standard_streams_use_regular_file(config.uses_stdout))
 }
@@ -201,6 +204,7 @@ fn visit_backend<C: Vfsi>(
             .with_fields(options.fields())
             .with_follow_final_symlink(false),
     )?;
+    let mut pending_path_bytes = vroot.as_os_str().len();
     let mut pending = vec![PendingEntry {
         entry: DirEntry::new(vroot.to_owned(), root),
         depth: 0,
@@ -221,6 +225,8 @@ fn visit_backend<C: Vfsi>(
     };
     let mut stopped = false;
     while let Some(mut task) = pending.pop() {
+        let task_path_bytes = task.entry.path().as_os_str().len();
+        pending_path_bytes -= task_path_bytes;
         let is_directory = task.entry.attrs().is_dir();
         let depth = task.depth;
         let emit = depth >= config.min_depth
@@ -253,7 +259,27 @@ fn visit_backend<C: Vfsi>(
             if depth > limits.max_walk_depth().get() {
                 return Err(io::Error::from(ErrorKind::FileTooLarge));
             }
-            match collect_directory(client, task.entry.path(), seed, options) {
+            // Reserve a pending Leave entry before staging children in
+            // postorder. Only paths still on the stack consume the budget.
+            let retained_entries = pending.len() + usize::from(config.depth_first);
+            let retained_path_bytes = pending_path_bytes
+                + if config.depth_first {
+                    task_path_bytes
+                } else {
+                    0
+                };
+            let available = options
+                .with_max_entries(
+                    limits
+                        .max_directory_entries()
+                        .saturating_sub(retained_entries),
+                )
+                .with_max_path_bytes(
+                    limits
+                        .max_directory_path_bytes()
+                        .saturating_sub(retained_path_bytes),
+                );
+            match collect_directory(client, task.entry.path(), seed, available) {
                 Ok(children) => children,
                 Err(error) if transport_kind(&error).is_some() => return Err(error),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => {
@@ -287,17 +313,26 @@ fn visit_backend<C: Vfsi>(
         };
         if config.depth_first {
             task.leaving = true;
+            pending_path_bytes += task_path_bytes;
             pending.push(task);
         }
         if config.sorted_output {
             entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
         }
-        pending.extend(entries.into_iter().rev().map(|entry| PendingEntry {
-            seed: seeds.remove(entry.path()),
-            entry,
-            depth: depth + 1,
-            leaving: false,
+        let staged_children = !entries.is_empty();
+        pending.extend(entries.into_iter().rev().map(|entry| {
+            pending_path_bytes += entry.path().as_os_str().len();
+            PendingEntry {
+                seed: seeds.remove(entry.path()),
+                entry,
+                depth: depth + 1,
+                leaving: false,
+            }
         }));
+        if staged_children {
+            debug_assert!(pending.len() <= limits.max_directory_entries());
+            debug_assert!(pending_path_bytes <= limits.max_directory_path_bytes());
+        }
     }
     if profiling {
         let marker = if stopped {
@@ -480,11 +515,11 @@ mod tests {
     #[test]
     fn cumulative_client_listing_limits_do_not_restrict_find() {
         let root = tempfile::tempdir().unwrap();
-        // The limits allow the root's two immediate entries, then force a
-        // cumulative quota failure at the first file in a child directory.
+        // Only the retained frontier fits; total entries and path bytes
+        // consumed over the full walk exceed the configured limits.
         let limits = ResourceLimits::new()
             .with_max_directory_entries(3)
-            .with_max_directory_path_bytes(8);
+            .with_max_directory_path_bytes(10);
         for directory in ["a", "b"] {
             std::fs::create_dir(root.path().join(directory)).unwrap();
             std::fs::write(root.path().join(directory).join("file"), b"").unwrap();
@@ -620,6 +655,111 @@ mod tests {
         )
         .unwrap();
         assert_eq!(matched, 1);
+    }
+
+    #[test]
+    fn retained_frontier_budget_resumes_deep_branches_without_replaying_matches() {
+        use super::super::matchers::Meta;
+
+        let root = tempfile::tempdir().unwrap();
+        let mut spine = root.path().to_path_buf();
+        for depth in 0..=8 {
+            for i in 0..4 {
+                std::fs::write(spine.join(format!("z-{i}")), b"").unwrap();
+            }
+            if depth < 8 {
+                spine.push("a");
+                std::fs::create_dir(&spine).unwrap();
+            }
+        }
+        let deepest_file = spine.join("z-0");
+        let outer_file = root.path().join("z-0");
+
+        // Every directory fits these independent quotas by itself. Pending
+        // siblings from the spine together exceed either one before its end.
+        for limits in [
+            ResourceLimits::new().with_max_directory_entries(18),
+            ResourceLimits::new().with_max_directory_path_bytes(96),
+        ] {
+            let client = Posix::new(root.path()).unwrap().with_limits(limits);
+            for depth_first in [false, true] {
+                let config = Config {
+                    sorted_output: true,
+                    depth_first,
+                    ..Config::default()
+                };
+                let mut visited = Vec::new();
+                let mut deepest_native = false;
+                let mut outer_vfsi = false;
+                visit_backend(
+                    &client,
+                    root.path(),
+                    Path::new("/"),
+                    &config,
+                    Attributes::MODE,
+                    |entry| {
+                        let native = matches!(entry.metadata().unwrap(), Meta::Std(_));
+                        if entry.path() == deepest_file {
+                            deepest_native = native;
+                        }
+                        if entry.path() == outer_file {
+                            outer_vfsi = !native;
+                        }
+                        visited.push(entry.into_path());
+                        WalkControl::Continue
+                    },
+                    unexpected_error,
+                )
+                .unwrap();
+
+                let native: Vec<_> = walkdir::WalkDir::new(root.path())
+                    .contents_first(depth_first)
+                    .sort_by(|a, b| a.file_name().cmp(b.file_name()))
+                    .into_iter()
+                    .map(|entry| entry.unwrap().into_path())
+                    .collect();
+                assert_eq!(visited, native);
+                assert!(deepest_native, "deep frontier must use native continuation");
+                assert!(outer_vfsi, "outer siblings must return to VFSI");
+            }
+        }
+    }
+
+    #[test]
+    fn native_timestamp_admission_follows_the_expression_and_parsed_format() {
+        use super::super::{parse_args, tests::FakeDependencies};
+
+        let root = tempfile::tempdir().unwrap();
+        let reference = root.path().join("reference");
+        std::fs::write(&reference, b"").unwrap();
+        let reference = reference.to_str().unwrap();
+        let deps = FakeDependencies::new();
+        for (expression, accelerated) in [
+            (&["-amin", "-1"][..], false),
+            (&["-atime", "0"][..], false),
+            (&["-used", "0"][..], false),
+            (&["-anewer", reference][..], false),
+            (&["-neweram", reference][..], false),
+            (&["-newerma", reference][..], false),
+            (&["-newermB", reference][..], false),
+            (&["-newerat", "2020-01-01"][..], false),
+            (&["-printf", "%a %p"][..], false),
+            (&["-printf", "%A@"][..], false),
+            (&["-printf", "%%a"][..], true),
+            (&["-printf", r"\c%a"][..], true),
+            (&["-newermm", reference][..], true),
+            (&["-newermt", "2020-01-01"][..], true),
+            (&["-type", "f"][..], true),
+            (&["-mmin", "-1"][..], true),
+            (&["-size", "+0c"][..], true),
+        ] {
+            let parsed = parse_args(expression).unwrap();
+            assert_eq!(
+                supports(&parsed.config, &deps, parsed.matcher.metadata_fields()),
+                accelerated,
+                "{expression:?}",
+            );
+        }
     }
 
     #[test]

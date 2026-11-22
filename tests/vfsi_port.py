@@ -167,6 +167,39 @@ with tempfile.TemporaryDirectory(prefix="vfsi-find-") as directory:
                 assert result.stdout.splitlines() == [os.fsencode(target_file)]
             finally:
                 blocked.chmod(0o700)
+    access_times = root / "access-times"
+    access_times.mkdir()
+    (access_times / "child").touch()
+    access_output = []
+    for mode in ["off", "dummy"]:
+        # Relatime updates this deliberately old directory access time on
+        # readdir. Noatime mounts still exercise admission and parity.
+        os.utime(access_times, (10, 10))
+        result = subprocess.run(
+            [str(binary), str(access_times), "-depth", "-type", "d", "-amin", "-1", "-print"],
+            capture_output=True,
+            env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+            timeout=15)
+        assert result.returncode == 0, result.stderr
+        if mode == "dummy":
+            assert b"reason=unsupported_mode" in result.stderr, result.stderr
+        access_output.append(result.stdout.splitlines())
+    assert access_output[0] == access_output[1], access_output
+    old_reference = root / "birth-reference"
+    old_reference.touch()
+    os.utime(old_reference, (10, 10))
+    birth_output = []
+    for mode in ["off", "dummy"]:
+        result = subprocess.run(
+            [str(binary), str(access_times), "-type", "f", "-newermB", str(old_reference), "-print"],
+            capture_output=True,
+            env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+            timeout=15)
+        if mode == "dummy":
+            assert b"reason=unsupported_mode" in result.stderr, result.stderr
+        diagnostics = [line for line in result.stderr.splitlines() if not line.startswith(b"[profile]")]
+        birth_output.append((result.returncode, result.stdout, diagnostics))
+    assert birth_output[0] == birth_output[1], birth_output
     deep = root / "deep"
     deepest = deep.joinpath(*(["d"] * 130))
     deepest.mkdir(parents=True)

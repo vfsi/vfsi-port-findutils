@@ -785,6 +785,15 @@ fn build_matcher_tree(
         ) {
             config.uses_stdout = true;
         }
+        #[cfg(all(target_os = "linux", feature = "vnfs"))]
+        if matches!(
+            predicate,
+            Predicate::Time(FileTimeType::Accessed)
+                | Predicate::Min(FileTimeType::Accessed)
+                | Predicate::Used
+        ) {
+            config.needs_native_timestamps = true;
+        }
         let starts_expression = !seen_expression_token;
         if !matches!(predicate, Predicate::Files0From) {
             seen_expression_token = true;
@@ -805,11 +814,13 @@ fn build_matcher_tree(
                     return Err(missing_argument_error(args, i).into());
                 }
                 i += 1;
-                Some(
-                    Printf::new(args[i], None)?
-                        .with_stdout_errors(config.stdout_errors.clone())
-                        .into_box(),
-                )
+                let printf =
+                    Printf::new(args[i], None)?.with_stdout_errors(config.stdout_errors.clone());
+                #[cfg(all(target_os = "linux", feature = "vnfs"))]
+                {
+                    config.needs_native_timestamps |= printf.observes_atime();
+                }
+                Some(printf.into_box())
             }
             Predicate::Fprint => {
                 if i >= args.len() - 1 {
@@ -1360,6 +1371,11 @@ fn build_matcher_tree(
                     return Err(From::from(
                         "This system does not provide a way to find the birth time of a file.",
                     ));
+                }
+                #[cfg(all(target_os = "linux", feature = "vnfs"))]
+                {
+                    config.needs_native_timestamps |= matches!(x_option.as_str(), "a" | "B")
+                        || matches!(y_option.as_str(), "a" | "B");
                 }
                 if y_option == "t" {
                     let time = args[i + 1];

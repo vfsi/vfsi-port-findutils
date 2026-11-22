@@ -59,21 +59,25 @@ Only the default `-P` mode (do not follow symlinks) and searches without `-x`
 use the VFSI path. Expressions with `-delete`, external commands (`-exec`,
 `-execdir`, `-ok`, or `-okdir`), or file output (`-fprint`, `-fprint0`,
 `-fprintf`, or `-fls`) use the standard traversal because these actions
-can change metadata after it has been fetched. Searches that need stat fields
-affected by writes likewise use standard traversal when an output stream can
-write to a regular file, including stderr diagnostics. Mount discovery inherits
+can change metadata after it has been fetched. Access-time predicates and
+format directives use the standard traversal because reading a directory
+or link can change its access time. Birth-time comparisons also use native
+metadata. Searches that need stat fields affected by writes likewise use
+standard traversal when an output stream can write to a regular file,
+including stderr diagnostics. Mount discovery inherits
 the supported mount security, version, port and export root. Unsupported modes
 or failed connection setup use the standard traversal. During matching,
 unreadable or vanished child directories are reported and readable siblings
-continue with a failure status. Transport, quota, and other terminal errors
+continue with a failure status. Terminal filesystem and transport errors
 stop traversal. Matching is never replayed through the standard walker.
 
 Traversal is incremental between directories. `-prune` avoids listing the
 pruned directory, and `-quit` stops without fetching the remaining tree.
-VFSI stages bounded directory pages before matching their entries. A directory
-that exceeds the staging budget uses the standard walker for its descendants
-without repeating earlier matches. The budget resets for each directory.
-The standard walker buffers siblings when `-sorted` requires sorting.
+VFSI shares one staging budget between pending siblings and the directory
+being read. Visiting an entry releases its share of the budget. A directory
+that cannot fit uses the standard walker for its descendants without repeating
+earlier matches. The standard walker buffers siblings when `-sorted` requires
+sorting.
 Name/path/type-only expressions request minimal metadata; unknown matchers
 conservatively request the supported stat fields. If a server cannot supply
 a requested UID or GID, the matcher reads the kernel ID when it needs it.

@@ -36,6 +36,9 @@ pub struct Config {
     /// Whether the expression has an action that writes to stdout.
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
     uses_stdout: bool,
+    /// Whether a predicate or output directive needs native access or birth times.
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    needs_native_timestamps: bool,
     min_depth: usize,
     max_depth: usize,
     sorted_output: bool,
@@ -66,6 +69,8 @@ impl Default for Config {
             may_modify_files: false,
             #[cfg(all(target_os = "linux", feature = "vnfs"))]
             uses_stdout: false,
+            #[cfg(all(target_os = "linux", feature = "vnfs"))]
+            needs_native_timestamps: false,
             min_depth: 0,
             max_depth: usize::MAX,
             sorted_output: false,
