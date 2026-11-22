@@ -209,7 +209,11 @@ else:
                         env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
                         timeout=15)
                     assert result.returncode == 1, (mode, expression, result.stderr)
-                    assert os.fsencode(denied) in result.stderr, result.stderr
+                    diagnostic_lines = [line for line in result.stderr.splitlines()
+                                        if not line.startswith(b"[profile]")]
+                    assert diagnostic_lines == [
+                        b"find: '" + os.fsencode(denied) + b"': Permission denied",
+                    ], result.stderr
                     assert os.fsencode(readable / "file") in result.stdout, result.stdout
                     if mode == "dummy":
                         marker = (b"reason=unsupported_mode" if "-exec" in expression
