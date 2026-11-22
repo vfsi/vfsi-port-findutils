@@ -2688,14 +2688,20 @@ fn find_ls_shows_device_numbers() {
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
     let backends = backends.chain(std::iter::once("dummy"));
     for backend in backends {
-        let result = ucmd()
+        // Keep both streams piped so the metadata-sensitive dummy scan
+        // remains eligible under the normal and coverage test harnesses.
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_find"))
             .env("VNFS_IMPL", backend)
             .env("VNFS_PROFILE", "1")
-            .args(&["/dev/null", "-ls"])
-            .succeeds();
-        result.stdout_contains(&expected);
+            .args(["/dev/null", "-ls"])
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(output.status.success(), "{backend}: {stderr}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&expected), "{backend}: {stdout}");
         if backend == "dummy" {
-            result.stderr_contains("[profile] find_walk_completed");
+            assert!(stderr.contains("[profile] find_walk_completed"), "{stderr}");
         }
     }
 }
