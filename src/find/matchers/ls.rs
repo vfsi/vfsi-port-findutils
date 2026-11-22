@@ -81,8 +81,8 @@ impl Ls {
             Ok((
                 metadata.ino()?,
                 metadata.nlink()?,
-                metadata.uid()?,
-                metadata.gid()?,
+                file_info.uid()?,
+                file_info.gid()?,
                 metadata.mode()?,
                 metadata.blocks()?,
             ))

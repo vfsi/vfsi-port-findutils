@@ -40,10 +40,7 @@ impl GroupMatcher {
 impl Matcher for GroupMatcher {
     #[cfg(unix)]
     fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
-        match file_info
-            .metadata()
-            .and_then(|m| m.gid().map_err(super::entry::WalkError::from))
-        {
+        match file_info.gid() {
             Ok(value) => self.gid.matches(value.into()),
             Err(_) => false,
         }
@@ -62,12 +59,10 @@ pub struct NoGroupMatcher {}
 impl Matcher for NoGroupMatcher {
     #[cfg(unix)]
     fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
-        let Ok(metadata) = file_info.metadata() else {
-            return true;
-        };
+        use nix::unistd::Gid;
 
-        let Ok(value) = metadata.gid() else {
-            return false;
+        let Ok(value) = file_info.gid() else {
+            return file_info.metadata().is_err();
         };
         let Ok(gid) = Group::from_gid(Gid::from_raw(value)) else {
             return true;

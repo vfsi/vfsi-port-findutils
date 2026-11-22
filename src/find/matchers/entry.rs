@@ -499,9 +499,9 @@ pub struct WalkEntry {
     follow: Follow,
     /// Cached metadata.
     meta: OnceCell<Result<Meta, WalkError>>,
-    /// Native-only identity lookup, shared by device-dependent predicates.
+    /// Native metadata shared by device and ownership lookups.
     #[cfg(unix)]
-    native_device: OnceCell<Result<u64, WalkError>>,
+    native_metadata: OnceCell<Result<Meta, WalkError>>,
 }
 
 impl WalkEntry {
@@ -512,7 +512,7 @@ impl WalkEntry {
             follow,
             meta: OnceCell::new(),
             #[cfg(unix)]
-            native_device: OnceCell::new(),
+            native_metadata: OnceCell::new(),
         }
     }
 
@@ -525,7 +525,7 @@ impl WalkEntry {
             follow,
             meta: Ok(Meta::Vfs(meta)).into(),
             #[cfg(unix)]
-            native_device: OnceCell::new(),
+            native_metadata: OnceCell::new(),
         }
     }
 
@@ -548,7 +548,7 @@ impl WalkEntry {
                         follow,
                         meta: OnceCell::new(),
                         #[cfg(unix)]
-                        native_device: OnceCell::new(),
+                        native_metadata: OnceCell::new(),
                     }
                 };
                 Ok(ret)
@@ -562,7 +562,7 @@ impl WalkEntry {
                             follow: Follow::Never,
                             meta: Ok(Meta::Std(meta)).into(),
                             #[cfg(unix)]
-                            native_device: OnceCell::new(),
+                            native_metadata: OnceCell::new(),
                         });
                     }
                 }
@@ -617,12 +617,36 @@ impl WalkEntry {
 
     #[cfg(unix)]
     pub fn device(&self) -> Result<u64, WalkError> {
-        if let Ok(device) = self.metadata()?.dev() {
-            return Ok(device);
+        self.metadata_field(Meta::dev)
+    }
+
+    #[cfg(unix)]
+    pub fn uid(&self) -> Result<u32, WalkError> {
+        self.metadata_field(Meta::uid)
+    }
+
+    #[cfg(unix)]
+    pub fn gid(&self) -> Result<u32, WalkError> {
+        self.metadata_field(Meta::gid)
+    }
+
+    #[cfg(unix)]
+    fn metadata_field<T>(&self, read: impl Fn(&Meta) -> io::Result<T>) -> Result<T, WalkError> {
+        let metadata = self.metadata()?;
+        match read(metadata) {
+            Ok(value) => Ok(value),
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                // A server may omit an attribute or supply an unmappable owner.
+                // Defer the kernel lookup until a matcher actually asks for it.
+                let native = self
+                    .native_metadata
+                    .get_or_init(|| self.get_metadata())
+                    .as_ref()
+                    .map_err(Clone::clone)?;
+                read(native).map_err(WalkError::from)
+            }
+            Err(error) => Err(error.into()),
         }
-        self.native_device
-            .get_or_init(|| self.get_metadata()?.dev().map_err(WalkError::from))
-            .clone()
     }
 
     /// Get the metadata on a cache miss.
@@ -740,11 +764,15 @@ mod vfsi_metadata_tests {
     }
 
     #[test]
-    fn omitted_ownership_does_not_match_root_or_zero_ids() {
+    fn omitted_ownership_uses_actual_ids_instead_of_zero() {
         use super::super::{
-            group::GroupMatcher, stat::InodeMatcher, user::UserMatcher, ComparableValue, Matcher,
+            build_top_level_matcher,
+            group::{GroupMatcher, NoGroupMatcher},
+            stat::InodeMatcher,
+            user::{NoUserMatcher, UserMatcher},
+            ComparableValue, Matcher,
         };
-        use crate::find::tests::FakeDependencies;
+        use crate::find::{tests::FakeDependencies, Config};
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("file");
         std::fs::write(&path, b"").unwrap();
@@ -752,11 +780,32 @@ mod vfsi_metadata_tests {
         let attrs = fs
             .attrs_with_options("/file", AttrsOptions::new().with_fields(Attributes::MODE))
             .unwrap();
-        let entry = WalkEntry::from_vfs(path, 0, Follow::Never, attrs);
+        let native = path.symlink_metadata().unwrap();
+        let entry = WalkEntry::from_vfs(&path, 0, Follow::Never, attrs.clone());
         let deps = FakeDependencies::new();
         let mut io = deps.new_matcher_io();
-        assert!(!UserMatcher::from_uid(0).matches(&entry, &mut io));
-        assert!(!GroupMatcher::from_gid(0).matches(&entry, &mut io));
+        assert!(UserMatcher::from_uid(native.uid()).matches(&entry, &mut io));
+        std::fs::remove_file(&path).unwrap();
+        assert!(GroupMatcher::from_gid(native.gid()).matches(&entry, &mut io));
+        assert_eq!(entry.device().unwrap(), native.dev());
+
+        let vanished = WalkEntry::from_vfs(&path, 0, Follow::Never, attrs);
+        assert!(vanished.file_type().is_file());
+        let uid = native.uid().to_string();
+        let expression = build_top_level_matcher(
+            &["-name", "file", "-print", "-o", "-uid", &uid],
+            &mut Config::default(),
+        )
+        .unwrap();
+        assert!(expression.matches(&vanished, &mut io));
+        assert!(vanished.native_metadata.get().is_none());
+        assert_eq!(vanished.uid().unwrap_err().kind(), ErrorKind::NotFound);
+        assert!(!UserMatcher::from_uid(native.uid()).matches(&vanished, &mut io));
+        assert!(!NoUserMatcher {}.matches(&vanished, &mut io));
+        assert!(!NoGroupMatcher {}.matches(&vanished, &mut io));
+        let missing = WalkEntry::new(path, 0, Follow::Never);
+        assert!(NoUserMatcher {}.matches(&missing, &mut io));
+        assert!(NoGroupMatcher {}.matches(&missing, &mut io));
         assert!(!InodeMatcher::new(ComparableValue::EqualTo(0)).matches(&entry, &mut io));
     }
 

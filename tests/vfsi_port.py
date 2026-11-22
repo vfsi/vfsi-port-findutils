@@ -49,6 +49,141 @@ with tempfile.TemporaryDirectory(prefix="vfsi-find-") as directory:
             assert b"find_fallback phase=admission reason=unsupported_mode matcher_effects=none" in result.stderr
         results.append(sorted(result.stdout.splitlines()))
     assert results[0] == results[1]
+    for mode in ["off", "dummy"]:
+        postorder = root / f"postorder-{mode}"
+        postorder.mkdir()
+        child = postorder / "child"
+        child.touch()
+        os.utime(postorder, (10, 10))
+        result = subprocess.run(
+            [str(binary), str(postorder), "-depth", "(", "-type", "f", "-delete",
+                "-o", "-type", "d", "-mmin", "-1", "-print", ")"],
+            capture_output=True,
+            env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+            timeout=15)
+        assert result.returncode == 0, result.stderr
+        if mode == "dummy":
+            assert b"reason=unsupported_mode" in result.stderr, result.stderr
+        assert not child.exists()
+        assert result.stdout.splitlines() == [os.fsencode(postorder)], result.stdout
+    for mode in ["off", "dummy"]:
+        siblings = root / f"hardlinks-{mode}"
+        siblings.mkdir()
+        first_link = siblings / "a-first"
+        first_link.touch()
+        second_link = siblings / "z-target"
+        os.link(first_link, second_link)
+        result = subprocess.run(
+            [str(binary), str(siblings), "-sorted", "-name", "a-first", "-delete",
+                "-o", "-name", "z-target", "-links", "1", "-print"],
+            capture_output=True,
+            env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+            timeout=15)
+        assert result.returncode == 0, result.stderr
+        if mode == "dummy":
+            assert b"reason=unsupported_mode" in result.stderr, result.stderr
+        assert not first_link.exists()
+        assert result.stdout.splitlines() == [os.fsencode(second_link)], result.stdout
+    for mode in ["off", "dummy"]:
+        siblings = root / f"exec-{mode}"
+        siblings.mkdir()
+        (siblings / "a-first").touch()
+        target_file = siblings / "z-target"
+        target_file.touch()
+        os.utime(target_file, (10, 10))
+        result = subprocess.run(
+            [str(binary), str(siblings), "-sorted", "-name", "a-first",
+                "-exec", "touch", "-m", str(target_file), ";",
+                "-o", "-name", "z-target", "-mmin", "-1", "-print"],
+            capture_output=True,
+            env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+            timeout=15)
+        assert result.returncode == 0, result.stderr
+        if mode == "dummy":
+            assert b"reason=unsupported_mode" in result.stderr, result.stderr
+        assert result.stdout.splitlines() == [os.fsencode(target_file)], result.stdout
+    for mode in ["off", "dummy"]:
+        siblings = root / f"fprint-{mode}"
+        siblings.mkdir()
+        (siblings / "a-first").touch()
+        target_file = siblings / "z-target"
+        result = subprocess.run(
+            [str(binary), str(siblings), "-sorted", "-name", "a-first",
+                "-fprint", str(target_file), "-o", "-name", "z-target",
+                "-size", "+0c", "-print"],
+            capture_output=True,
+            env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+            timeout=15)
+        assert result.returncode == 0, result.stderr
+        if mode == "dummy":
+            assert b"reason=unsupported_mode" in result.stderr, result.stderr
+        assert target_file.read_bytes().splitlines() == [os.fsencode(siblings / "a-first")]
+        assert result.stdout.splitlines() == [os.fsencode(target_file)], result.stdout
+    for alias in (False, True):
+        for mode in ["off", "dummy"]:
+            siblings = root / f"stdout-{alias}-{mode}"
+            siblings.mkdir()
+            first = siblings / "a-first"
+            first.touch()
+            target_file = siblings / "z-target"
+            target_file.touch()
+            output = target_file
+            if alias:
+                output = root / f"stdout-link-{mode}"
+                os.link(target_file, output)
+            for filter_args in ([], ["-o", "-name", "z-target", "-size", "+0c", "-print"]):
+                with output.open("wb") as stream:
+                    result = subprocess.run(
+                        [str(binary), str(siblings), "-sorted", "-name", "a-first", "-print", *filter_args],
+                        stdout=stream, stderr=subprocess.PIPE,
+                        env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+                        timeout=15)
+                assert result.returncode == 0, result.stderr
+                if mode == "dummy":
+                    marker = b"reason=unsupported_mode" if filter_args else b"find_walk_completed"
+                    assert marker in result.stderr, result.stderr
+                expected = [os.fsencode(first)]
+                if filter_args:
+                    expected.append(os.fsencode(target_file))
+                assert output.read_bytes().splitlines() == expected
+    if os.geteuid() != 0:
+        for mode in ["off", "dummy"]:
+            siblings = root / f"stderr-{mode}"
+            siblings.mkdir()
+            blocked = siblings / "a-blocked"
+            blocked.mkdir()
+            blocked.chmod(0)
+            try:
+                target_file = siblings / "z-target"
+                with target_file.open("wb") as stream:
+                    result = subprocess.run(
+                        [str(binary), str(siblings), "-sorted", "-name", "z-target",
+                            "-size", "+0c", "-print"],
+                        stdout=subprocess.PIPE, stderr=stream,
+                        env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode),
+                        timeout=15)
+                assert result.returncode == 1, target_file.read_bytes()
+                assert os.fsencode(blocked) in target_file.read_bytes()
+                assert result.stdout.splitlines() == [os.fsencode(target_file)]
+            finally:
+                blocked.chmod(0o700)
+    deep = root / "deep"
+    deepest = deep.joinpath(*(["d"] * 130))
+    deepest.mkdir(parents=True)
+    sentinel = deepest / "sentinel"
+    sentinel.touch()
+    for depth_args in ([], ["-maxdepth", "128"], ["-maxdepth", "131"]):
+        for mode in ["off", "dummy"]:
+            result = subprocess.run(
+                [str(binary), str(deep), *depth_args, "-name", "sentinel", "-print"],
+                capture_output=True,
+                env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"),
+                timeout=15)
+            assert result.returncode == 0, result.stderr
+            if mode == "dummy":
+                assert b"find_walk_completed" in result.stderr, result.stderr
+            expected = [] if depth_args == ["-maxdepth", "128"] else [os.fsencode(sentinel)]
+            assert result.stdout.splitlines() == expected, result.stdout
 print("find VFSI metadata, pruning, and activation checks passed")
 
 if os.geteuid() == 0:
@@ -77,7 +212,9 @@ else:
                     assert os.fsencode(denied) in result.stderr, result.stderr
                     assert os.fsencode(readable / "file") in result.stdout, result.stdout
                     if mode == "dummy":
-                        assert b"find_walk_completed_with_errors" in result.stderr, result.stderr
+                        marker = (b"reason=unsupported_mode" if "-exec" in expression
+                                  else b"find_walk_completed_with_errors")
+                        assert marker in result.stderr, result.stderr
                     outputs.append((sorted(result.stdout.splitlines()),
                         sorted(log.read_bytes().splitlines()) if log.exists() else []))
                 assert outputs[0] == outputs[1], (expression, outputs)

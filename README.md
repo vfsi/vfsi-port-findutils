@@ -56,19 +56,24 @@ At runtime, the `VNFS_IMPL` environment variable selects the backend:
 - `nfs` — the NFS server hosting the search root.
 
 Only the default `-P` mode (do not follow symlinks) and searches without `-x`
-use the VFSI path. Mount discovery inherits the supported mount security,
-version, port and export root. Unsupported modes or failed connection setup
-use the standard traversal. During matching, unreadable or vanished child
-directories are reported and readable siblings continue; the command still
-returns a failure status. Transport, quota, and other terminal errors stop
-traversal. Matching is never replayed through the standard walker, avoiding
-duplicate output, deletions or executed commands.
+use the VFSI path. Expressions with `-delete`, external commands (`-exec`,
+`-execdir`, `-ok`, or `-okdir`), or file output (`-fprint`, `-fprint0`,
+`-fprintf`, or `-fls`) use the standard traversal because these actions
+can change metadata after it has been fetched. Searches that need stat fields
+affected by writes likewise use standard traversal when an output stream can
+write to a regular file, including stderr diagnostics. Mount discovery inherits
+the supported mount security, version, port and export root. Unsupported modes
+or failed connection setup use the standard traversal. During matching,
+unreadable or vanished child directories are reported and readable siblings
+continue with a failure status. Transport, quota, and other terminal errors
+stop traversal. Matching is never replayed through the standard walker.
 
 Traversal is incremental between directories. `-prune` avoids listing the
 pruned directory, and `-quit` stops without fetching the remaining tree.
 Sorting buffers only a bounded directory/frontier, not the whole tree.
 Name/path/type-only expressions request minimal metadata; unknown matchers
-conservatively request the supported stat fields.
+conservatively request the supported stat fields. If a server cannot supply
+a requested UID or GID, the matcher reads the kernel ID when it needs it.
 
 Build and run with the feature enabled:
 
