@@ -11,16 +11,21 @@ with tempfile.TemporaryDirectory(prefix="vfsi-find-") as directory:
     (root / "sub").mkdir()
     (root / "sub/file").write_text("data")
     (root / "alias").symlink_to("sub")
-    for expression in [["-printf", "%p %D %F %i %U %G %m %n %s\\n"], ["-maxdepth", "0"], ["-depth"], ["-name", "sub", "-prune", "-o", "-print"], ["-size", "4c"]]:
+    for expression in [["-printf", "%p %D %F %i %U %G %m %n %s\\n"], ["-maxdepth", "0"], ["-maxdepth", "0", "-sorted", "-print"], ["-depth"], ["-name", "sub", "-prune", "-o", "-print"], ["-size", "4c"]]:
         results = []
         for mode in ["off", "dummy"]:
             result = subprocess.run([str(binary), str(root), *expression], capture_output=True,
                 env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"))
             assert result.returncode == 0, result.stderr
-            if mode == "dummy": assert b"find_walk_completed" in result.stderr
+            if "-maxdepth" in expression:
+                assert result.stdout.splitlines() == [os.fsencode(root)], result.stdout
+            if mode == "dummy":
+                marker = b"reason=root_only" if "-maxdepth" in expression else b"find_walk_completed"
+                assert marker in result.stderr, result.stderr
             results.append(sorted(result.stdout.splitlines()))
         assert results[0] == results[1], (expression,results)
     for expression in [["-print", "-quit"],
+            ["-name", "file", "-print", "-quit"],
             ["-exec", "printf", "%s\\n", "{}", "+"]]:
         results = []
         for mode in ["off", "dummy"]:
@@ -29,7 +34,8 @@ with tempfile.TemporaryDirectory(prefix="vfsi-find-") as directory:
                 timeout=15)
             assert result.returncode == 0, result.stderr
             if mode == "dummy" and "-quit" in expression:
-                assert b"find_walk_stopped" in result.stderr, result.stderr
+                marker = b"reason=root_only" if expression == ["-print", "-quit"] else b"find_walk_stopped"
+                assert marker in result.stderr, result.stderr
                 assert b"find_walk_completed" not in result.stderr, result.stderr
             results.append(sorted(result.stdout.splitlines()))
         assert results[0] == results[1], (expression, results)
