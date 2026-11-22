@@ -422,7 +422,9 @@ fn process_dir(
                 );
             }
         } else if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-            eprintln!("[profile] find_fallback phase=admission reason=unsupported_mode matcher_effects=none");
+            eprintln!(
+                "[profile] find_fallback phase=admission reason=unsupported_mode matcher_effects=none"
+            );
         }
     }
 
@@ -462,7 +464,6 @@ fn process_dir(
                     None => writeln!(&mut stderr(), "{}: {message}", program_name()),
                 }
                 .unwrap();
-            }
             }
             Ok(entry) => match driver.visit(&entry) {
                 EntryDecision::Stop => break,

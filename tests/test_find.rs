@@ -2684,10 +2684,20 @@ fn find_ls_shows_device_numbers() {
     let rdev = fs::metadata("/dev/null").unwrap().rdev() as dev_t;
     let expected = format!(" {:>3}, {:>3} ", major(rdev), minor(rdev));
 
-    ucmd()
-        .args(&["/dev/null", "-ls"])
-        .succeeds()
-        .stdout_contains(expected);
+    let backends = std::iter::once("off");
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    let backends = backends.chain(std::iter::once("dummy"));
+    for backend in backends {
+        let result = ucmd()
+            .env("VNFS_IMPL", backend)
+            .env("VNFS_PROFILE", "1")
+            .args(&["/dev/null", "-ls"])
+            .succeeds();
+        result.stdout_contains(&expected);
+        if backend == "dummy" {
+            result.stderr_contains("[profile] find_walk_completed");
+        }
+    }
 }
 
 // /dev/null is character device 1,3 on Linux; check the literal GNU layout.

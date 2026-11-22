@@ -122,9 +122,11 @@ impl Ls {
                 match metadata {
                     super::Meta::Std(metadata) => Some(metadata.rdev()),
                     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-                    super::Meta::Vfs(_) => std::fs::metadata(file_info.path())
-                        .ok()
-                        .map(|metadata| metadata.rdev()),
+                    super::Meta::Vfs(metadata) => metadata.device_id().or_else(|| {
+                        std::fs::symlink_metadata(file_info.path())
+                            .ok()
+                            .map(|metadata| metadata.rdev())
+                    }),
                 }
             }
             _ => None,
@@ -251,6 +253,17 @@ impl Ls {
 }
 
 impl Matcher for Ls {
+    #[cfg(all(target_os = "linux", feature = "vnfs"))]
+    fn metadata_fields(&self) -> vnfs::directory::Attributes {
+        use vnfs::directory::Attributes;
+        Attributes::stat()
+            | Attributes::BLOCKS
+            | Attributes::UID
+            | Attributes::GID
+            | Attributes::MTIME
+            | Attributes::RDEV
+    }
+
     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
         if let Some(file) = &self.output_file {
             self.print(file_info, matcher_io, file, true);
