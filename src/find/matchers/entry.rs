@@ -20,8 +20,8 @@ use super::Follow;
 enum Entry {
     /// Wraps an explicit path and depth.
     Explicit(PathBuf, usize),
-    /// Wraps a WalkDir entry.
-    WalkDir(DirEntry),
+    /// Wraps a WalkDir entry and its depth below the original starting point.
+    WalkDir(DirEntry, usize),
 }
 
 /// File types.
@@ -535,16 +535,29 @@ impl WalkEntry {
         result: walkdir::Result<DirEntry>,
         follow: Follow,
     ) -> Result<Self, WalkError> {
-        let result = result.map_err(WalkError::from);
+        Self::from_walkdir_at_depth(result, follow, 0)
+    }
+
+    pub(crate) fn from_walkdir_at_depth(
+        result: walkdir::Result<DirEntry>,
+        follow: Follow,
+        offset: usize,
+    ) -> Result<Self, WalkError> {
+        let result = result.map_err(|error| {
+            let mut error = WalkError::from(error);
+            error.depth = error.depth.map(|depth| depth + offset);
+            error
+        });
 
         match result {
             Ok(entry) => {
-                let ret = if entry.depth() == 0 && follow != Follow::Never {
+                let depth = entry.depth() + offset;
+                let ret = if depth == 0 && follow != Follow::Never {
                     // DirEntry::file_type() is wrong for root symlinks when follow_root_links is set
                     Self::new(entry.path(), 0, follow)
                 } else {
                     Self {
-                        inner: Entry::WalkDir(entry),
+                        inner: Entry::WalkDir(entry, depth),
                         follow,
                         meta: OnceCell::new(),
                         #[cfg(unix)]
@@ -577,7 +590,7 @@ impl WalkEntry {
     pub fn path(&self) -> &Path {
         match &self.inner {
             Entry::Explicit(path, _) => path.as_path(),
-            Entry::WalkDir(ent) => ent.path(),
+            Entry::WalkDir(ent, _) => ent.path(),
         }
     }
 
@@ -585,7 +598,7 @@ impl WalkEntry {
     pub fn into_path(self) -> PathBuf {
         match self.inner {
             Entry::Explicit(path, _) => path,
-            Entry::WalkDir(ent) => ent.into_path(),
+            Entry::WalkDir(ent, _) => ent.into_path(),
         }
     }
 
@@ -598,7 +611,7 @@ impl WalkEntry {
                     .next_back()
                     .map_or_else(|| path.as_os_str(), std::path::Component::as_os_str)
             }
-            Entry::WalkDir(ent) => ent.file_name(),
+            Entry::WalkDir(ent, _) => ent.file_name(),
         }
     }
 
@@ -606,7 +619,7 @@ impl WalkEntry {
     pub fn depth(&self) -> usize {
         match &self.inner {
             Entry::Explicit(_, depth) => *depth,
-            Entry::WalkDir(ent) => ent.depth(),
+            Entry::WalkDir(_, depth) => *depth,
         }
     }
 
@@ -659,7 +672,7 @@ impl WalkEntry {
     pub fn metadata(&self) -> Result<&Meta, WalkError> {
         let result = self.meta.get_or_init(|| match &self.inner {
             Entry::Explicit(_, _) => self.get_metadata(),
-            Entry::WalkDir(ent) => Ok(Meta::Std(ent.metadata()?)),
+            Entry::WalkDir(ent, _) => Ok(Meta::Std(ent.metadata()?)),
         });
         result.as_ref().map_err(std::clone::Clone::clone)
     }
@@ -668,7 +681,7 @@ impl WalkEntry {
     pub fn file_type(&self) -> FileType {
         match &self.inner {
             Entry::Explicit(_, _) => self.metadata().map_or(FileType::Unknown, Meta::file_type),
-            Entry::WalkDir(ent) => ent.file_type().into(),
+            Entry::WalkDir(ent, _) => ent.file_type().into(),
         }
     }
 
@@ -684,7 +697,7 @@ impl WalkEntry {
                     self.file_type().is_symlink()
                 }
             }
-            Entry::WalkDir(ent) => ent.path_is_symlink(),
+            Entry::WalkDir(ent, _) => ent.path_is_symlink(),
         }
     }
 }

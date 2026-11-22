@@ -479,16 +479,7 @@ fn process_dir(
             Err(err) => {
                 driver.status = 1;
                 let message = uucore::error::strip_errno(&io::Error::from(&err));
-                match err.path() {
-                    Some(path) => writeln!(
-                        &mut stderr(),
-                        "{}: '{}': {message}",
-                        program_name(),
-                        path.display()
-                    ),
-                    None => writeln!(&mut stderr(), "{}: {message}", program_name()),
-                }
-                .unwrap();
+                report_walk_error(err.path(), &message);
             }
             Ok(entry) => match driver.visit(&entry) {
                 EntryDecision::Stop => break,
@@ -498,6 +489,19 @@ fn process_dir(
         }
     }
     driver.finish()
+}
+
+fn report_walk_error(path: Option<&std::path::Path>, message: &str) {
+    match path {
+        Some(path) => writeln!(
+            &mut stderr(),
+            "{}: '{}': {message}",
+            program_name(),
+            path.display()
+        ),
+        None => writeln!(&mut stderr(), "{}: {message}", program_name()),
+    }
+    .unwrap();
 }
 
 /// Drive matchers incrementally over the VFSI traversal.
@@ -525,12 +529,7 @@ fn process_vfsi(
         },
         |path, _, error| {
             traversal_errors = true;
-            writeln!(
-                &mut stderr(),
-                "Error processing '{}': {error}",
-                path.display()
-            )
-            .unwrap();
+            report_walk_error(Some(path), &vnfs::walk_error_message(error));
         },
     )?;
     if traversal_errors {
@@ -538,7 +537,7 @@ fn process_vfsi(
     }
     if let Err(error) = result {
         driver.status = 1;
-        writeln!(&mut stderr(), "Error: {error}").unwrap();
+        report_walk_error(Some(dir.as_ref()), &vnfs::walk_error_message(&error));
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
             eprintln!("[profile] find_walk_failed phase=execute replay=forbidden");
         }

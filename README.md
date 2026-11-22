@@ -70,7 +70,10 @@ stop traversal. Matching is never replayed through the standard walker.
 
 Traversal is incremental between directories. `-prune` avoids listing the
 pruned directory, and `-quit` stops without fetching the remaining tree.
-Sorting buffers only a bounded directory/frontier, not the whole tree.
+VFSI stages bounded directory pages before matching their entries. A directory
+that exceeds the staging budget uses the standard walker for its descendants
+without repeating earlier matches. The budget resets for each directory.
+The standard walker buffers siblings when `-sorted` requires sorting.
 Name/path/type-only expressions request minimal metadata; unknown matchers
 conservatively request the supported stat fields. If a server cannot supply
 a requested UID or GID, the matcher reads the kernel ID when it needs it.
