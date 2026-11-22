@@ -123,6 +123,13 @@ fn visit_backend<C: Vfsi>(
                 })
             },
             |path, depth, error| {
+                if config.ignore_readdir_race
+                    && depth > 0
+                    && (error.kind() == std::io::ErrorKind::NotFound
+                        || error.raw_os_error() == Some(uucore::libc::ENOTDIR))
+                {
+                    return Ok(ControlFlow::Continue(()));
+                }
                 had_errors = true;
                 let path = render_path(typed, vroot, path)?;
                 on_error(&path, depth, &error);
