@@ -939,7 +939,8 @@ mod tests {
             let entry = WalkEntry::new(path, 0, super::super::Follow::Never);
             for (large_blocks, expected) in [(false, small), (true, large)] {
                 assert_eq!(
-                    format_directive(&entry, &FormatDirective::Blocks { large_blocks }).unwrap(),
+                    format_directive(&entry, None, &FormatDirective::Blocks { large_blocks })
+                        .unwrap(),
                     expected
                 );
             }
