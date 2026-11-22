@@ -286,6 +286,11 @@ fn parse_args(args: &[&str]) -> Result<ParsedInfo, Box<dyn Error>> {
     // started.
     let matcher = matchers::build_top_level_matcher(&args[i..], &mut config)
         .map_err(|e| ParseError::shift(e, i))?;
+    // An unconditional quit on the first entry needs only root metadata.
+    // Keep the ordinary walk from visiting descendants.
+    if matches!(&args[i..], ["-quit"] | ["-print", "-quit"]) {
+        config.max_depth = 0;
+    }
     let mut files0_paths = None;
     if let Some(name) = &config.files0_argument {
         if paths_given {
@@ -400,7 +405,13 @@ fn process_dir(
 
     // Fallback is allowed only before matcher effects begin.
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    if vnfs::is_enabled() {
+    if vnfs::is_enabled() && config.max_depth == 0 {
+        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+            eprintln!(
+                "[profile] find_fallback phase=admission reason=root_only matcher_effects=none"
+            );
+        }
+    } else if vnfs::is_enabled() {
         if vnfs::supports(config) {
             if let Some(result) = process_vfsi(dir, config, deps, matcher, quit) {
                 return result;
@@ -422,7 +433,8 @@ fn process_dir(
         .same_file_system(config.same_file_system)
         .follow_links(config.follow == Follow::Always)
         .follow_root_links(config.follow != Follow::Never);
-    if config.sorted_output {
+    // WalkDir eagerly reads a directory when a sorter is installed.
+    if config.sorted_output && config.max_depth > 0 {
         walkdir = walkdir.sort_by(|a, b| a.file_name().cmp(b.file_name()));
     }
 
@@ -1347,6 +1359,20 @@ mod tests {
         assert_eq!(
             deps.get_output_as_string(),
             fix_up_slashes("./test_data/links/link-f\n")
+        );
+    }
+
+    #[test]
+    fn only_unconditional_quit_limits_the_walk_to_the_root() {
+        for expression in [&["-quit"][..], &["-print", "-quit"][..]] {
+            assert_eq!(parse_args(expression).unwrap().config.max_depth, 0);
+        }
+        assert_eq!(
+            parse_args(&["-name", "child", "-print", "-quit"])
+                .unwrap()
+                .config
+                .max_depth,
+            usize::MAX
         );
     }
 
