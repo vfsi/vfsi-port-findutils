@@ -264,7 +264,7 @@ fn visit_backend<C: Vfsi>(
             pending.push(task);
         }
         if config.sorted_output {
-            entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+            entries.sort_by(|a, b| sort_name(a.path()).cmp(&sort_name(b.path())));
         }
         let staged_children = !entries.is_empty();
         pending.extend(entries.into_iter().rev().map(|entry| {
@@ -321,6 +321,17 @@ pub fn walk_error_message(error: &io::Error) -> String {
     )
 }
 
+// Directory entries usually end in a plain name. Avoid parsing the path
+// into components for every sort comparison, keeping Path semantics for
+// trailing separators and dot components.
+fn sort_name(path: &Path) -> Option<&std::ffi::OsStr> {
+    use std::os::unix::ffi::OsStrExt;
+    match path.as_os_str().as_bytes().rsplit(|b| *b == b'/').next()? {
+        b"" | b"." | b".." => path.file_name(),
+        name => Some(std::ffi::OsStr::from_bytes(name)),
+    }
+}
+
 fn render_path(typed: &Path, vroot: &Path, path: &Path) -> vnfs::Result<PathBuf> {
     let relative = path
         .strip_prefix(vroot)
@@ -334,7 +345,11 @@ fn render_path(typed: &Path, vroot: &Path, path: &Path) -> vnfs::Result<PathBuf>
     Ok(if relative.as_os_str().is_empty() {
         typed.to_path_buf()
     } else {
-        typed.join(relative)
+        let mut rendered =
+            PathBuf::with_capacity(typed.as_os_str().len() + 1 + relative.as_os_str().len());
+        rendered.push(typed);
+        rendered.push(relative);
+        rendered
     })
 }
 
@@ -347,6 +362,23 @@ mod tests {
             path.display()
         );
     }
+    #[test]
+    fn sort_keys_preserve_filename_order() {
+        use std::os::unix::ffi::OsStrExt;
+        for bytes in [
+            b"/dir/name".as_slice(),
+            b"/dir/.",
+            b"/dir/..",
+            b"/dir/",
+            b"/",
+            b"abc",
+            b"/a/\xff",
+        ] {
+            let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
+            assert_eq!(sort_name(path), path.file_name());
+        }
+    }
+
     #[test]
     fn rendered_paths_preserve_the_operand_and_stay_below_the_walk_root() {
         use std::os::unix::ffi::OsStrExt;
