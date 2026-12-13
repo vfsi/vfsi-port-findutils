@@ -4,12 +4,11 @@ use super::matchers::WalkEntry;
 use super::{Config, Dependencies, Follow};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::path::{Path, PathBuf};
-use vnfs::directory::{
-    Attributes, AttrsOptions, DepthLimit, DirEntry, DirectoryCursor, WalkControl,
-};
+use std::path::Path;
+use vnfs::directory::{Attributes, DepthLimit, DirEntry, DirectoryCursor, WalkControl};
 use vnfs::error::{native_status, transport_kind, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
+use vnfs::helpers::{OperandPaths, ResolvePath};
 use vnfs::nfs::NfsBuilder;
 use vnfs::posix::Posix;
 
@@ -41,7 +40,7 @@ pub fn visit(
     on_error: impl FnMut(&Path, usize, &vnfs::Error),
 ) -> Option<vnfs::Result<()>> {
     let typed = Path::new(dir);
-    let (base, vroot) = mount_operand(typed)?;
+    let (base, vroot) = ResolvePath::NoFollow.split_operand(typed).ok()?;
     // Find's CLI depth is independent of the VFSI default depth budget.
     let limits = ResourceLimits::default().with_max_walk_depth(DepthLimit::unlimited());
     match std::env::var("VNFS_IMPL").as_deref() {
@@ -69,24 +68,6 @@ pub fn visit(
         )),
         _ => None,
     }
-}
-
-fn mount_operand(typed: &Path) -> Option<(PathBuf, PathBuf)> {
-    // Canonicalize the parent, not the final symlink: -P must report the link.
-    let (base, vroot) = if std::fs::symlink_metadata(typed).ok()?.is_dir() {
-        // A mount-point operand must be discovered on that mount, not its
-        // local parent. Only actual directories are canonicalized here.
-        (typed.canonicalize().ok()?, PathBuf::from("/"))
-    } else if let Some(name) = typed.file_name() {
-        let parent = typed
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        (parent.canonicalize().ok()?, Path::new("/").join(name))
-    } else {
-        (typed.canonicalize().ok()?, PathBuf::from("/"))
-    };
-    Some((base, vroot))
 }
 
 /// Follow the native walk under an over-budget directory. Its root was
@@ -145,12 +126,8 @@ fn visit_backend<C: Vfsi>(
         .directory_options()
         .with_fields(fields)
         .with_allow_symlink_components(false);
-    let root = client.attrs_with_options(
-        vroot,
-        AttrsOptions::new()
-            .with_fields(options.fields())
-            .with_follow_final_symlink(false),
-    )?;
+    let root = client.symlink_attrs_with(vroot, options.fields())?;
+    let paths = OperandPaths::new(typed, vroot);
     let mut pending_path_bytes = vroot.as_os_str().len();
     let mut pending = vec![PendingEntry {
         entry: DirEntry::new(vroot.to_owned(), root),
@@ -180,7 +157,7 @@ fn visit_backend<C: Vfsi>(
             && depth <= config.max_depth
             && (!is_directory || task.leaving == config.depth_first);
         let decision = if emit {
-            let path = render_path(typed, vroot, task.entry.path())?;
+            let path = paths.render(task.entry.path())?;
             callback(WalkEntry::from_vfs(
                 path,
                 depth,
@@ -215,22 +192,12 @@ fn visit_backend<C: Vfsi>(
                 } else {
                     0
                 };
-            let available = options
-                .with_max_entries(
-                    limits
-                        .max_directory_entries()
-                        .saturating_sub(retained_entries),
-                )
-                .with_max_path_bytes(
-                    limits
-                        .max_directory_path_bytes()
-                        .saturating_sub(retained_path_bytes),
-                );
+            let available = options.remaining_after(limits, retained_entries, retained_path_bytes);
             match client.read_dir_with_cursors(task.entry.path(), seed, available) {
                 Ok(children) => children,
                 Err(error) if transport_kind(&error).is_some() => return Err(error),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => {
-                    let path = render_path(typed, vroot, task.entry.path())?;
+                    let path = paths.render(task.entry.path())?;
                     if profiling {
                         eprintln!(
                             "[profile] find_fallback phase=directory reason=budget replay=none"
@@ -251,7 +218,7 @@ fn visit_backend<C: Vfsi>(
                             | ErrorKind::NotADirectory
                     ) =>
                 {
-                    let path = render_path(typed, vroot, task.entry.path())?;
+                    let path = paths.render(task.entry.path())?;
                     report_error(&path, depth, &error);
                     (Vec::new(), HashMap::new())
                 }
@@ -264,7 +231,7 @@ fn visit_backend<C: Vfsi>(
             pending.push(task);
         }
         if config.sorted_output {
-            entries.sort_by(|a, b| sort_name(a.path()).cmp(&sort_name(b.path())));
+            sort_siblings(&mut entries);
         }
         let staged_children = !entries.is_empty();
         pending.extend(entries.into_iter().rev().map(|entry| {
@@ -321,41 +288,36 @@ pub fn walk_error_message(error: &io::Error) -> String {
     )
 }
 
-// Directory entries usually end in a plain name. Avoid parsing the path
-// into components for every sort comparison, keeping Path semantics for
-// trailing separators and dot components.
-fn sort_name(path: &Path) -> Option<&std::ffi::OsStr> {
+// With an identical raw parent prefix, byte order is filename order.
+// Check once per entry instead of parsing two names per comparison.
+fn sibling_prefix(path: &Path) -> Option<&[u8]> {
     use std::os::unix::ffi::OsStrExt;
-    match path.as_os_str().as_bytes().rsplit(|b| *b == b'/').next()? {
-        b"" | b"." | b".." => path.file_name(),
-        name => Some(std::ffi::OsStr::from_bytes(name)),
-    }
+    path.as_os_str()
+        .as_bytes()
+        .strip_suffix(path.file_name()?.as_bytes())
 }
 
-fn render_path(typed: &Path, vroot: &Path, path: &Path) -> vnfs::Result<PathBuf> {
-    let relative = path
-        .strip_prefix(vroot)
-        .map_err(|_| std::io::Error::from_raw_os_error(uucore::libc::EINVAL))?;
-    if relative
-        .components()
-        .any(|part| matches!(part, std::path::Component::ParentDir))
+fn sort_siblings(entries: &mut [DirEntry]) {
+    let prefix = entries
+        .first()
+        .and_then(|entry| sibling_prefix(entry.path()));
+    if prefix.is_some()
+        && entries
+            .iter()
+            .skip(1)
+            .all(|entry| sibling_prefix(entry.path()) == prefix)
     {
-        return Err(std::io::Error::from_raw_os_error(uucore::libc::EINVAL));
-    }
-    Ok(if relative.as_os_str().is_empty() {
-        typed.to_path_buf()
+        entries.sort_by(|a, b| a.path().as_os_str().cmp(b.path().as_os_str()));
     } else {
-        let mut rendered =
-            PathBuf::with_capacity(typed.as_os_str().len() + 1 + relative.as_os_str().len());
-        rendered.push(typed);
-        rendered.push(relative);
-        rendered
-    })
+        // Equivalent parents can have different spellings, such as /dir//.
+        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::path::PathBuf;
     fn unexpected_error(path: &Path, depth: usize, error: &vnfs::Error) {
         panic!(
             "unexpected traversal error at {} depth {depth}: {error}",
@@ -365,17 +327,22 @@ mod tests {
     #[test]
     fn sort_keys_preserve_filename_order() {
         use std::os::unix::ffi::OsStrExt;
-        for bytes in [
-            b"/dir/name".as_slice(),
-            b"/dir/.",
-            b"/dir/..",
-            b"/dir/",
-            b"/",
-            b"abc",
-            b"/a/\xff",
+        let root = tempfile::tempdir().unwrap();
+        let attrs = Posix::new(root.path()).unwrap().attrs("/").unwrap();
+        for names in [
+            [b"/dir/z".as_slice(), b"/dir/a", b"/dir/\xff"],
+            [b"/dir//z".as_slice(), b"/dir/a", b"/dir/\xff"],
+            [b"/dir/z/".as_slice(), b"/dir/a/.", b"/dir/\xff"],
         ] {
-            let path = Path::new(std::ffi::OsStr::from_bytes(bytes));
-            assert_eq!(sort_name(path), path.file_name());
+            let mut entries = names.map(|bytes| {
+                DirEntry::new(std::ffi::OsStr::from_bytes(bytes).into(), attrs.clone())
+            });
+            sort_siblings(&mut entries);
+            assert_eq!(
+                entries.map(|entry| entry.into_parts().0),
+                [names[1], names[0], names[2]]
+                    .map(|b| PathBuf::from(std::ffi::OsStr::from_bytes(b)))
+            );
         }
     }
 
@@ -385,18 +352,24 @@ mod tests {
         let typed = Path::new("./alias");
         let root = Path::new("/tree");
         assert_eq!(
-            render_path(typed, root, root).unwrap().as_os_str(),
+            OperandPaths::new(typed, root)
+                .render(root)
+                .unwrap()
+                .as_os_str(),
             "./alias"
         );
         let name = std::ffi::OsStr::from_bytes(b"name-\xff");
         assert_eq!(
-            render_path(typed, root, &root.join(name))
+            OperandPaths::new(typed, root)
+                .render(&root.join(name))
                 .unwrap()
                 .as_os_str(),
             typed.join(name).as_os_str()
         );
         for malformed in ["/tree-sibling/file", "/tree/../outside"] {
-            assert!(render_path(typed, root, Path::new(malformed)).is_err());
+            assert!(OperandPaths::new(typed, root)
+                .render(Path::new(malformed))
+                .is_err());
         }
     }
 
@@ -406,13 +379,13 @@ mod tests {
         let directory = root.path().join("mounted");
         std::fs::create_dir(&directory).unwrap();
         assert_eq!(
-            mount_operand(&directory).unwrap(),
+            ResolvePath::NoFollow.split_operand(&directory).unwrap(),
             (directory.canonicalize().unwrap(), PathBuf::from("/"))
         );
         let link = root.path().join("link");
         std::os::unix::fs::symlink(&directory, &link).unwrap();
         assert_eq!(
-            mount_operand(&link).unwrap(),
+            ResolvePath::NoFollow.split_operand(&link).unwrap(),
             (root.path().canonicalize().unwrap(), PathBuf::from("/link"))
         );
     }
