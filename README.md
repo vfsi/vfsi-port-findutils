@@ -89,5 +89,6 @@ cargo build --release --features vnfs
 VNFS_IMPL=nfs target/release/find /path/on/nfs -type f
 ```
 
-Maturity: experimental. This port uses the public `vnfs` 0.0.46 crate from
-crates.io; a sibling development checkout is not required.
+Maturity: experimental. This development branch needs the sibling `../vnfs`
+checkout with `VfsiExt::read_dir_with_cursors`. The `port-review46` branch
+uses the published vnfs 0.0.46 crate.

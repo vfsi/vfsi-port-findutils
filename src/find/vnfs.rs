@@ -4,10 +4,9 @@ use super::matchers::WalkEntry;
 use super::{Config, Dependencies, Follow};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
-use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use vnfs::directory::{
-    Attributes, AttrsOptions, DepthLimit, DirEntry, DirectoryCursor, ListDirOptions, WalkControl,
+    Attributes, AttrsOptions, DepthLimit, DirEntry, DirectoryCursor, WalkControl,
 };
 use vnfs::error::{native_status, transport_kind, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
@@ -88,63 +87,6 @@ fn mount_operand(typed: &Path) -> Option<(PathBuf, PathBuf)> {
         (typed.canonicalize().ok()?, PathBuf::from("/"))
     };
     Some((base, vroot))
-}
-
-/// Staged siblings are published together only after the whole directory fits.
-fn collect_directory(
-    client: &impl Vfsi,
-    path: &Path,
-    mut cursor: Option<DirectoryCursor>,
-    mut options: ListDirOptions,
-) -> io::Result<(Vec<DirEntry>, HashMap<PathBuf, DirectoryCursor>)> {
-    let mut entries = Vec::new();
-    let mut seeds = HashMap::new();
-    loop {
-        let mut pages = client
-            .dir_pages_batch(
-                &[path],
-                vec![cursor],
-                options,
-                NonZeroUsize::new(128).unwrap(),
-            )
-            .map_err(vnfs::error::IndexedError::into_cause)?;
-        let page = pages.pop().expect("validated page count");
-        let too_large = || io::Error::from(ErrorKind::FileTooLarge);
-        let remaining_entries = options
-            .max_entries()
-            .unwrap()
-            .checked_sub(page.listing.entries.len())
-            .ok_or_else(too_large)?;
-        let remaining_bytes = page
-            .listing
-            .entries
-            .iter()
-            .try_fold(options.max_path_bytes().unwrap(), |bytes, entry| {
-                bytes.checked_sub(entry.path().as_os_str().len())
-            })
-            .ok_or_else(too_large)?;
-        options = options
-            .with_max_entries(remaining_entries)
-            .with_max_path_bytes(remaining_bytes);
-        // Most directories fit on one page. Keep that allocation.
-        if entries.is_empty() {
-            entries = page.listing.entries;
-        } else {
-            entries.extend(page.listing.entries);
-        }
-        for child in page.children {
-            if seeds.insert(child.path().to_owned(), child).is_some() {
-                return Err(io::Error::new(
-                    ErrorKind::InvalidData,
-                    "duplicate child directory cursor",
-                ));
-            }
-        }
-        cursor = page.continuation;
-        if cursor.is_none() {
-            return Ok((entries, seeds));
-        }
-    }
 }
 
 /// Follow the native walk under an over-budget directory. Its root was
@@ -284,7 +226,7 @@ fn visit_backend<C: Vfsi>(
                         .max_directory_path_bytes()
                         .saturating_sub(retained_path_bytes),
                 );
-            match collect_directory(client, task.entry.path(), seed, available) {
+            match client.read_dir_with_cursors(task.entry.path(), seed, available) {
                 Ok(children) => children,
                 Err(error) if transport_kind(&error).is_some() => return Err(error),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => {
