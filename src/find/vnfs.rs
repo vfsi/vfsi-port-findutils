@@ -101,7 +101,7 @@ fn collect_directory(
     let mut seeds = HashMap::new();
     loop {
         let mut pages = client
-            .dir_pages_all(
+            .dir_pages_batch(
                 &[path],
                 vec![cursor],
                 options,
