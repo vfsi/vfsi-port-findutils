@@ -108,7 +108,7 @@ fn collect_directory(
                 NonZeroUsize::new(128).unwrap(),
             )
             .map_err(vnfs::error::IndexedError::into_cause)?;
-        let mut page = pages.pop().expect("validated page count");
+        let page = pages.pop().expect("validated page count");
         let too_large = || io::Error::from(ErrorKind::FileTooLarge);
         let remaining_entries = options
             .max_entries()
@@ -126,7 +126,12 @@ fn collect_directory(
         options = options
             .with_max_entries(remaining_entries)
             .with_max_path_bytes(remaining_bytes);
-        entries.append(&mut page.listing.entries);
+        // Most directories fit on one page. Keep that allocation.
+        if entries.is_empty() {
+            entries = page.listing.entries;
+        } else {
+            entries.extend(page.listing.entries);
+        }
         for child in page.children {
             if seeds.insert(child.path().to_owned(), child).is_some() {
                 return Err(io::Error::new(
