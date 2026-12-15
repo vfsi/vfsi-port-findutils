@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use vnfs::directory::{
-    Attributes, AttrsOptions, DepthLimit, DirEntry, DirectoryCursor, WalkControl,
+    Attributes, Attrs, AttrsOptions, DepthLimit, DirEntry, DirectoryCursor, WalkControl,
 };
 use vnfs::error::{native_status, transport_kind, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
@@ -114,6 +114,25 @@ struct PendingEntry {
     leaving: bool,
 }
 
+fn emit_entry(
+    paths: &OperandPaths<'_>,
+    config: &Config,
+    depth: usize,
+    path: &Path,
+    attrs: Attrs,
+    callback: &mut impl FnMut(WalkEntry) -> WalkControl,
+) -> vnfs::Result<WalkControl> {
+    if depth < config.min_depth || depth > config.max_depth {
+        return Ok(WalkControl::Continue);
+    }
+    Ok(callback(WalkEntry::from_vfs(
+        paths.render(path)?,
+        depth,
+        Follow::Never,
+        attrs,
+    )))
+}
+
 fn visit_backend<C: Vfsi>(
     client: &C,
     typed: &Path,
@@ -150,7 +169,7 @@ fn visit_backend<C: Vfsi>(
         on_error(path, depth, error);
     };
     let mut stopped = false;
-    while let Some(task) = pending.pop() {
+    'walk: while let Some(task) = pending.pop() {
         let (path, attrs) = task.entry.into_parts();
         let task_path_bytes = path.as_os_str().len();
         pending_path_bytes -= task_path_bytes;
@@ -160,16 +179,13 @@ fn visit_backend<C: Vfsi>(
         let leave_attrs = if descend && config.depth_first {
             Some(attrs)
         } else {
-            if depth >= config.min_depth && depth <= config.max_depth {
-                let rendered = paths.render(&path)?;
-                match callback(WalkEntry::from_vfs(rendered, depth, Follow::Never, attrs)) {
-                    WalkControl::Stop => {
-                        stopped = true;
-                        break;
-                    }
-                    WalkControl::SkipSubtree => continue,
-                    WalkControl::Continue => {}
+            match emit_entry(&paths, config, depth, &path, attrs, &mut callback)? {
+                WalkControl::Stop => {
+                    stopped = true;
+                    break;
                 }
+                WalkControl::SkipSubtree => continue,
+                WalkControl::Continue => {}
             }
             None
         };
@@ -236,7 +252,20 @@ fn visit_backend<C: Vfsi>(
         if config.sorted_output {
             sort_siblings(&mut entries);
         }
-        let staged_children = !entries.is_empty();
+        // With no child directories, listing order is already DFS order.
+        // Consume the page directly instead of copying it onto the pending stack.
+        if entries.iter().all(|entry| !entry.attrs().is_dir()) {
+            for entry in entries {
+                let (path, attrs) = entry.into_parts();
+                if emit_entry(&paths, config, depth + 1, &path, attrs, &mut callback)?
+                    == WalkControl::Stop
+                {
+                    stopped = true;
+                    break 'walk;
+                }
+            }
+            continue;
+        }
         pending.extend(entries.into_iter().rev().map(|entry| {
             pending_path_bytes += entry.path().as_os_str().len();
             PendingEntry {
@@ -246,10 +275,8 @@ fn visit_backend<C: Vfsi>(
                 leaving: false,
             }
         }));
-        if staged_children {
-            debug_assert!(pending.len() <= limits.max_directory_entries());
-            debug_assert!(pending_path_bytes <= limits.max_directory_path_bytes());
-        }
+        debug_assert!(pending.len() <= limits.max_directory_entries());
+        debug_assert!(pending_path_bytes <= limits.max_directory_path_bytes());
     }
     if profiling {
         let marker = if stopped {
@@ -817,6 +844,41 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn sorted_leaf_page_stops_before_remaining_files_and_postorder_parent() {
+        let root = tempfile::tempdir().unwrap();
+        for name in ["c", "a", "b"] {
+            std::fs::write(root.path().join(name), b"").unwrap();
+        }
+        let client = Posix::new(root.path()).unwrap();
+        let mut visited = Vec::new();
+        visit_backend(
+            &client,
+            Path::new("typed"),
+            Path::new("/"),
+            &Config {
+                depth_first: true,
+                sorted_output: true,
+                ..Config::default()
+            },
+            Attributes::MODE,
+            |entry| {
+                visited.push((entry.path().to_owned(), entry.depth()));
+                if entry.path() == Path::new("typed/b") {
+                    WalkControl::Stop
+                } else {
+                    WalkControl::SkipSubtree
+                }
+            },
+            unexpected_error,
+        )
+        .unwrap();
+        assert_eq!(
+            visited,
+            [(PathBuf::from("typed/a"), 1), (PathBuf::from("typed/b"), 1)]
+        );
     }
 
     #[test]
