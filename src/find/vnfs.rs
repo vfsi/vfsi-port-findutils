@@ -150,36 +150,33 @@ fn visit_backend<C: Vfsi>(
         on_error(path, depth, error);
     };
     let mut stopped = false;
-    while let Some(mut task) = pending.pop() {
-        let task_path_bytes = task.entry.path().as_os_str().len();
+    while let Some(task) = pending.pop() {
+        let (path, attrs) = task.entry.into_parts();
+        let task_path_bytes = path.as_os_str().len();
         pending_path_bytes -= task_path_bytes;
-        let is_directory = task.entry.attrs().is_dir();
+        let descend = attrs.is_dir() && !task.leaving;
         let depth = task.depth;
-        let emit = depth >= config.min_depth
-            && depth <= config.max_depth
-            && (!is_directory || task.leaving == config.depth_first);
-        let decision = if emit {
-            let path = paths.render(task.entry.path())?;
-            callback(WalkEntry::from_vfs(
-                path,
-                depth,
-                Follow::Never,
-                task.entry.attrs().clone(),
-            ))
+        // A postorder directory needs its metadata only on the return visit.
+        let leave_attrs = if descend && config.depth_first {
+            Some(attrs)
         } else {
-            WalkControl::Continue
+            if depth >= config.min_depth && depth <= config.max_depth {
+                let rendered = paths.render(&path)?;
+                match callback(WalkEntry::from_vfs(rendered, depth, Follow::Never, attrs)) {
+                    WalkControl::Stop => {
+                        stopped = true;
+                        break;
+                    }
+                    WalkControl::SkipSubtree => continue,
+                    WalkControl::Continue => {}
+                }
+            }
+            None
         };
-        if decision == WalkControl::Stop {
-            stopped = true;
-            break;
-        }
-        if !is_directory || task.leaving {
+        if !descend {
             continue;
         }
-        let seed = task.seed.take();
-        let (mut entries, mut seeds) = if depth >= config.max_depth
-            || decision == WalkControl::SkipSubtree
-        {
+        let (mut entries, mut seeds) = if depth >= config.max_depth {
             (Vec::new(), HashMap::new())
         } else {
             if depth > limits.max_walk_depth().get() {
@@ -195,11 +192,11 @@ fn visit_backend<C: Vfsi>(
                     0
                 };
             let available = options.remaining_after(limits, retained_entries, retained_path_bytes);
-            match client.list_with_cursors(task.entry.path(), seed, available) {
+            match client.list_with_cursors(&path, task.seed, available) {
                 Ok(children) => children,
                 Err(error) if transport_kind(&error).is_some() => return Err(error),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => {
-                    let path = paths.render(task.entry.path())?;
+                    let path = paths.render(&path)?;
                     if profiling {
                         eprintln!(
                             "[profile] find_fallback phase=directory reason=budget replay=none"
@@ -220,17 +217,21 @@ fn visit_backend<C: Vfsi>(
                             | ErrorKind::NotADirectory
                     ) =>
                 {
-                    let path = paths.render(task.entry.path())?;
+                    let path = paths.render(&path)?;
                     report_error(&path, depth, &error);
                     (Vec::new(), HashMap::new())
                 }
                 Err(error) => return Err(error),
             }
         };
-        if config.depth_first {
-            task.leaving = true;
+        if let Some(attrs) = leave_attrs {
             pending_path_bytes += task_path_bytes;
-            pending.push(task);
+            pending.push(PendingEntry {
+                entry: DirEntry::new(path, attrs),
+                depth,
+                seed: None,
+                leaving: true,
+            });
         }
         if config.sorted_output {
             sort_siblings(&mut entries);
