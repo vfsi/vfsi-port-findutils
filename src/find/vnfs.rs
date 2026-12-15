@@ -5,7 +5,9 @@ use super::{Config, Dependencies, Follow};
 use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use vnfs::directory::{Attributes, DepthLimit, DirEntry, DirectoryCursor, WalkControl};
+use vnfs::directory::{
+    Attributes, AttrsOptions, DepthLimit, DirEntry, DirectoryCursor, WalkControl,
+};
 use vnfs::error::{native_status, transport_kind, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
 use vnfs::helpers::{OperandPaths, ResolvePath};
@@ -126,7 +128,7 @@ fn visit_backend<C: Vfsi>(
         .directory_options()
         .with_fields(fields)
         .with_allow_symlink_components(false);
-    let root = client.symlink_attrs_with(vroot, options.fields())?;
+    let root = client.attrs_with_options(vroot, AttrsOptions::nofollow(options.fields()))?;
     let paths = OperandPaths::new(typed, vroot);
     let mut pending_path_bytes = vroot.as_os_str().len();
     let mut pending = vec![PendingEntry {
@@ -193,7 +195,7 @@ fn visit_backend<C: Vfsi>(
                     0
                 };
             let available = options.remaining_after(limits, retained_entries, retained_path_bytes);
-            match client.read_dir_with_cursors(task.entry.path(), seed, available) {
+            match client.list_with_cursors(task.entry.path(), seed, available) {
                 Ok(children) => children,
                 Err(error) if transport_kind(&error).is_some() => return Err(error),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => {
