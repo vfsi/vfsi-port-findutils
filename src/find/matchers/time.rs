@@ -461,18 +461,26 @@ impl UsedMatcher {
         let Ok(used) = accessed.duration_since(changed) else {
             return Ok(false);
         };
+        Ok(self.matches_duration(used))
+    }
+
+    fn matches_duration(&self, used: Duration) -> bool {
+        // Equal timestamps fall in the first day but do not satisfy +0.
         if used.is_zero() {
-            return Ok(false);
+            return matches!(
+                self.days,
+                ComparableValue::EqualTo(1) | ComparableValue::LessThan(1..)
+            );
         }
         let day = Duration::from_secs(SECONDS_PER_DAY as u64).as_nanos();
         let days = used.as_nanos().div_ceil(day) as u64;
-        Ok(match self.days {
+        match self.days {
             ComparableValue::MoreThan(n) => days > n,
             ComparableValue::EqualTo(n) => days == n,
             // days is rounded up, so a file used 12 hours after its change
             // counts as 1 day and must still match -used -1, as in GNU find.
             ComparableValue::LessThan(n) => days <= n,
-        })
+        }
     }
 
     pub fn new(days: ComparableValue) -> Self {
@@ -1037,6 +1045,24 @@ mod tests {
         assert_eq!(signed_age_secs(past_i64, false), i64::MAX);
         assert_eq!(signed_age_secs(Duration::from_secs(90), false), 90);
         assert_eq!(signed_age_secs(Duration::from_secs(90), true), -90);
+    }
+
+    #[test]
+    fn used_equal_access_and_change_times() {
+        use ComparableValue::{EqualTo, LessThan, MoreThan};
+
+        for (days, expected) in [
+            (EqualTo(0), false),
+            (EqualTo(1), true),
+            (LessThan(0), false),
+            (LessThan(1), true),
+            (LessThan(2), true),
+            (MoreThan(0), false),
+        ] {
+            let matcher = UsedMatcher::new(days);
+            assert_eq!(matcher.matches_duration(Duration::ZERO), expected);
+        }
+        assert!(UsedMatcher::new(MoreThan(0)).matches_duration(Duration::from_secs(1)));
     }
 
     #[test]
