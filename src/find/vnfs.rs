@@ -173,8 +173,8 @@ fn visit_backend<C: Vfsi>(
         let (path, attrs) = task.entry.into_parts();
         let task_path_bytes = path.as_os_str().len();
         pending_path_bytes -= task_path_bytes;
-        let descend = attrs.is_dir() && !task.leaving;
         let depth = task.depth;
+        let descend = attrs.is_dir() && !task.leaving && depth < config.max_depth;
         // A postorder directory needs its metadata only on the return visit.
         let leave_attrs = if descend && config.depth_first {
             Some(attrs)
@@ -192,9 +192,7 @@ fn visit_backend<C: Vfsi>(
         if !descend {
             continue;
         }
-        let mut listing = if depth >= config.max_depth {
-            CursorListing::default()
-        } else {
+        let mut listing = {
             if depth > limits.max_walk_depth().get() {
                 return Err(io::Error::from(ErrorKind::FileTooLarge));
             }
@@ -252,9 +250,11 @@ fn visit_backend<C: Vfsi>(
         if config.sorted_output {
             sort_siblings(&mut listing.entries);
         }
-        // With no child directories, listing order is already DFS order.
-        // Consume the page directly instead of copying it onto the pending stack.
-        if listing.entries.iter().all(|entry| !entry.attrs().is_dir()) {
+        // At the depth limit directories are leaves too. Emit these entries
+        // directly in listing order without staging a DFS frontier.
+        if depth + 1 == config.max_depth
+            || listing.entries.iter().all(|entry| !entry.attrs().is_dir())
+        {
             for entry in listing.into_entries() {
                 let (path, attrs) = entry.into_parts();
                 if emit_entry(&paths, config, depth + 1, &path, attrs, &mut callback)?
@@ -782,13 +782,16 @@ mod tests {
         let out = collect(
             &Config {
                 depth_first: true,
+                sorted_output: true,
                 max_depth: 1,
                 ..Config::default()
             },
             false,
         );
-        assert!(out.iter().all(|entry| entry.1 <= 1));
-        assert_eq!(out.last().unwrap().0, "");
+        assert_eq!(
+            out,
+            [("a.txt".into(), 1), ("sub".into(), 1), (String::new(), 0)]
+        );
     }
 
     #[test]
