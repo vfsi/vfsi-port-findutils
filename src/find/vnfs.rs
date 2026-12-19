@@ -2,11 +2,11 @@
 //! once matching has begun, failures never replay side effects via walkdir.
 use super::matchers::WalkEntry;
 use super::{Config, Dependencies, Follow};
-use std::collections::HashMap;
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use vnfs::directory::{
-    Attributes, Attrs, AttrsOptions, DepthLimit, DirEntry, DirectoryCursor, WalkControl,
+    Attributes, Attrs, AttrsOptions, CursorListing, DepthLimit, DirEntry, DirectoryCursor,
+    WalkControl,
 };
 use vnfs::error::{native_status, transport_kind, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
@@ -192,8 +192,8 @@ fn visit_backend<C: Vfsi>(
         if !descend {
             continue;
         }
-        let (mut entries, mut seeds) = if depth >= config.max_depth {
-            (Vec::new(), HashMap::new())
+        let mut listing = if depth >= config.max_depth {
+            CursorListing::default()
         } else {
             if depth > limits.max_walk_depth().get() {
                 return Err(io::Error::from(ErrorKind::FileTooLarge));
@@ -208,7 +208,7 @@ fn visit_backend<C: Vfsi>(
                     0
                 };
             let available = options.remaining_after(limits, retained_entries, retained_path_bytes);
-            match client.list_with_cursors(&path, task.seed, available) {
+            match client.list_from_cursor(&path, task.seed, available) {
                 Ok(children) => children,
                 Err(error) if transport_kind(&error).is_some() => return Err(error),
                 Err(error) if error.kind() == ErrorKind::FileTooLarge => {
@@ -223,7 +223,7 @@ fn visit_backend<C: Vfsi>(
                         stopped = true;
                         break;
                     }
-                    (Vec::new(), HashMap::new())
+                    CursorListing::default()
                 }
                 Err(error)
                     if matches!(
@@ -235,7 +235,7 @@ fn visit_backend<C: Vfsi>(
                 {
                     let path = paths.render(&path)?;
                     report_error(&path, depth, &error);
-                    (Vec::new(), HashMap::new())
+                    CursorListing::default()
                 }
                 Err(error) => return Err(error),
             }
@@ -250,12 +250,12 @@ fn visit_backend<C: Vfsi>(
             });
         }
         if config.sorted_output {
-            sort_siblings(&mut entries);
+            sort_siblings(&mut listing.entries);
         }
         // With no child directories, listing order is already DFS order.
         // Consume the page directly instead of copying it onto the pending stack.
-        if entries.iter().all(|entry| !entry.attrs().is_dir()) {
-            for entry in entries {
+        if listing.entries.iter().all(|entry| !entry.attrs().is_dir()) {
+            for entry in listing.into_entries() {
                 let (path, attrs) = entry.into_parts();
                 if emit_entry(&paths, config, depth + 1, &path, attrs, &mut callback)?
                     == WalkControl::Stop
@@ -266,15 +266,20 @@ fn visit_backend<C: Vfsi>(
             }
             continue;
         }
-        pending.extend(entries.into_iter().rev().map(|entry| {
-            pending_path_bytes += entry.path().as_os_str().len();
-            PendingEntry {
-                seed: seeds.remove(entry.path()),
-                entry,
-                depth: depth + 1,
-                leaving: false,
-            }
-        }));
+        pending.extend(
+            listing
+                .into_entries_with_cursors()
+                .rev()
+                .map(|(entry, seed)| {
+                    pending_path_bytes += entry.path().as_os_str().len();
+                    PendingEntry {
+                        seed,
+                        entry,
+                        depth: depth + 1,
+                        leaving: false,
+                    }
+                }),
+        );
         debug_assert!(pending.len() <= limits.max_directory_entries());
         debug_assert!(pending_path_bytes <= limits.max_directory_path_bytes());
     }
