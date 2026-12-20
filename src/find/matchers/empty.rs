@@ -22,25 +22,13 @@ impl EmptyMatcher {
 }
 
 impl Matcher for EmptyMatcher {
-    fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
-        if file_info.file_type().is_file() {
-            match file_info
+    fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
+        let result = if file_info.file_type().is_file() {
+            file_info
                 .metadata()
-                .map_err(std::io::Error::from)
+                .map_err(io::Error::from)
                 .and_then(super::Meta::len)
-            {
-                Ok(size) => size == 0,
-                Err(err) => {
-                    writeln!(
-                        &mut stderr(),
-                        "Error getting size for {}: {}",
-                        file_info.path().display(),
-                        err
-                    )
-                    .unwrap();
-                    false
-                }
-            }
+                .map(|size| size == 0)
         } else if file_info.file_type().is_dir() {
             read_dir(file_info.path()).map(|mut it| it.next().is_none())
         } else {

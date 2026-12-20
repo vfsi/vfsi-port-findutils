@@ -42,7 +42,7 @@ pub struct Ls {
 }
 
 impl Ls {
-    fn format_last_modified(metadata: &std::fs::Metadata) -> String {
+    fn format_last_modified(metadata: &super::Meta) -> String {
         metadata
             .modified()
             .ok()
@@ -128,24 +128,18 @@ impl Ls {
                             .map(|metadata| metadata.rdev())
                     }),
                 }
-            } else {
-                number_of_blocks + (4 - (remainder))
             }
+            _ => None,
         };
-        let permission =
-            { format_permissions(metadata.permissions().mode() as uucore::libc::mode_t) };
-        let hard_links = metadata.nlink();
-        // Fall back to the numeric id when the uid/gid has no passwd/group entry
-        // (unmapped owner) — matching GNU find, which never crashes. uucore::entries
-        // serializes the non-thread-safe getpwuid/getgrgid behind a mutex.
-        let user =
-            uucore::entries::uid2usr(metadata.uid()).unwrap_or_else(|_| metadata.uid().to_string());
-        let group =
-            uucore::entries::gid2grp(metadata.gid()).unwrap_or_else(|_| metadata.gid().to_string());
-        let last_modified = {
-            let system_time = metadata.modified().unwrap();
-            let now_utc: DateTime<chrono::Utc> = system_time.into();
-            now_utc.format("%b %e %H:%M")
+        let size = if let Some(rdev) = rdev {
+            let rdev = rdev as uucore::libc::dev_t;
+            format!(
+                "{:>3}, {:>3}",
+                uucore::libc::major(rdev),
+                uucore::libc::minor(rdev)
+            )
+        } else {
+            size.to_string()
         };
         let last_modified = Self::format_last_modified(metadata);
         let mut path = file_info.path().to_string_lossy().into_owned();

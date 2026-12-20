@@ -59,20 +59,10 @@ pub struct NoGroupMatcher {}
 impl Matcher for NoGroupMatcher {
     #[cfg(unix)]
     fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
-        use nix::unistd::Gid;
-
         let Ok(value) = file_info.gid() else {
             return file_info.metadata().is_err();
         };
-        let Ok(gid) = Group::from_gid(Gid::from_raw(value)) else {
-            return true;
-        };
-
-        let Some(_group) = gid else {
-            return true;
-        };
-
-        false
+        !super::names::group_exists(value)
     }
 
     #[cfg(not(unix))]

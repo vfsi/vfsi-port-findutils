@@ -68,6 +68,7 @@ use std::{
     cell::Cell,
     error::Error,
     fs::File,
+    io::{self, stderr, Write},
     path::{Path, PathBuf},
     rc::Rc,
     str::FromStr,

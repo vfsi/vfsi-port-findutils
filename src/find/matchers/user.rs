@@ -57,20 +57,10 @@ pub struct NoUserMatcher {}
 impl Matcher for NoUserMatcher {
     #[cfg(unix)]
     fn matches(&self, file_info: &WalkEntry, _: &mut MatcherIO) -> bool {
-        use nix::unistd::Uid;
-
         let Ok(value) = file_info.uid() else {
             return file_info.metadata().is_err();
         };
-        let Ok(uid) = User::from_uid(Uid::from_raw(value)) else {
-            return true;
-        };
-
-        let Some(_user) = uid else {
-            return true;
-        };
-
-        false
+        !super::names::user_exists(value)
     }
 
     #[cfg(not(unix))]
