@@ -706,8 +706,8 @@ impl WalkEntry {
 mod vfsi_metadata_tests {
     use super::*;
     use vnfs::directory::{Attributes, AttrsOptions};
-    use vnfs::files::VfsiExt;
     use vnfs::posix::Posix;
+    use vnfs::ScalarExt;
 
     #[test]
     fn absent_integer_fields_and_device_identity_are_not_zero() {
@@ -716,7 +716,7 @@ mod vfsi_metadata_tests {
         std::fs::write(&path, b"").unwrap();
         let fs = Posix::new(root.path()).unwrap();
         let attrs = fs
-            .attrs_with_options("/file", AttrsOptions::new().with_fields(Attributes::MODE))
+            .attrs_with("/file", AttrsOptions::new().with_fields(Attributes::MODE))
             .unwrap();
         let entry = WalkEntry::from_vfs(&path, 0, Follow::Never, attrs);
         let metadata = entry.metadata().unwrap();
@@ -744,7 +744,7 @@ mod vfsi_metadata_tests {
         std::fs::write(&path, b"").unwrap();
         let fs = Posix::new(root.path()).unwrap();
         let attrs = fs
-            .attrs_with_options("/file", AttrsOptions::new().with_fields(Attributes::MODE))
+            .attrs_with("/file", AttrsOptions::new().with_fields(Attributes::MODE))
             .unwrap();
         let entry = WalkEntry::from_vfs(&path, 0, Follow::Never, attrs);
         let device = entry.device().unwrap();
@@ -759,7 +759,7 @@ mod vfsi_metadata_tests {
         std::fs::write(&path, b"").unwrap();
         let fs = Posix::new(root.path()).unwrap();
         let attrs = fs
-            .attrs_with_options("/file", AttrsOptions::new().with_fields(Attributes::MODE))
+            .attrs_with("/file", AttrsOptions::new().with_fields(Attributes::MODE))
             .unwrap();
         std::fs::remove_file(&path).unwrap();
         let entry = WalkEntry::from_vfs(&path, 0, Follow::Never, attrs.clone());
@@ -791,7 +791,7 @@ mod vfsi_metadata_tests {
         std::fs::write(&path, b"").unwrap();
         let fs = Posix::new(root.path()).unwrap();
         let attrs = fs
-            .attrs_with_options("/file", AttrsOptions::new().with_fields(Attributes::MODE))
+            .attrs_with("/file", AttrsOptions::new().with_fields(Attributes::MODE))
             .unwrap();
         let native = path.symlink_metadata().unwrap();
         let entry = WalkEntry::from_vfs(&path, 0, Follow::Never, attrs.clone());
@@ -838,7 +838,7 @@ mod vfsi_metadata_tests {
             (Attributes::MODE | Attributes::SIZE, true),
         ] {
             let metadata = fs
-                .attrs_with_options("/empty", AttrsOptions::new().with_fields(fields))
+                .attrs_with("/empty", AttrsOptions::new().with_fields(fields))
                 .unwrap();
             let entry = WalkEntry::from_vfs("typed/empty", 1, Follow::Never, metadata);
             assert_eq!(empty.matches(&entry, &mut matcher_io), expected);
@@ -852,7 +852,7 @@ mod vfsi_metadata_tests {
         std::fs::write(root.path().join("file"), b"hello").unwrap();
         let fs = Posix::new(root.path()).unwrap();
         let metadata = fs
-            .attrs_with_options("/file", AttrsOptions::new().with_fields(Attributes::MODE))
+            .attrs_with("/file", AttrsOptions::new().with_fields(Attributes::MODE))
             .unwrap();
         let entry = WalkEntry::from_vfs("typed/file", 1, Follow::Never, metadata);
         let cached = entry.metadata().unwrap();
@@ -867,7 +867,7 @@ mod vfsi_metadata_tests {
             ErrorKind::Unsupported
         );
         let full = Meta::Vfs(
-            fs.attrs_with_options(
+            fs.attrs_with(
                 "/file",
                 AttrsOptions::new().with_fields(Attributes::stat() | Attributes::MTIME),
             )

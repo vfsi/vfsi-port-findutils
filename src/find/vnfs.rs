@@ -8,7 +8,7 @@ use vnfs::directory::{
     Attributes, Attrs, AttrsOptions, CursorListing, DepthLimit, DirEntry, DirectoryCursor,
 };
 use vnfs::error::{native_status, transport_kind, StatusCode};
-use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
+use vnfs::files::{ResourceLimits, ScalarExt, Vfsi, VfsiExt};
 use vnfs::helpers::{OperandPaths, ResolvePath};
 use vnfs::nfs::NfsBuilder;
 use vnfs::posix::Posix;
@@ -146,7 +146,7 @@ fn visit_backend<C: Vfsi>(
         .directory_options()
         .with_fields(fields)
         .with_allow_symlink_components(false);
-    let root = client.attrs_with_options(vroot, AttrsOptions::nofollow(options.fields()))?;
+    let root = client.attrs_with(vroot, AttrsOptions::nofollow(options.fields()))?;
     let paths = OperandPaths::new(typed, vroot);
     let mut pending_path_bytes = vroot.as_os_str().len();
     let mut pending = vec![PendingEntry {
