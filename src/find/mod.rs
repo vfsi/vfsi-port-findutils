@@ -586,11 +586,7 @@ fn process_vfsi(
         dir,
         config,
         fields,
-        |entry| match driver.visit(&entry) {
-            EntryDecision::Stop => ::vnfs::directory::WalkControl::Stop,
-            EntryDecision::Prune => ::vnfs::directory::WalkControl::SkipSubtree,
-            EntryDecision::Continue => ::vnfs::directory::WalkControl::Continue,
-        },
+        |entry| driver.visit(&entry),
         |path, _, error| {
             traversal_errors = true;
             report_walk_error(Some(path), &vnfs::walk_error_message(error));

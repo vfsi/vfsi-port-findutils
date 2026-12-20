@@ -1,12 +1,11 @@
 //! Incremental VFSI traversal. Pruning runs before reading a directory;
 //! once matching has begun, failures never replay side effects via walkdir.
 use super::matchers::WalkEntry;
-use super::{Config, Dependencies, Follow};
+use super::{Config, Dependencies, EntryDecision, Follow};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use vnfs::directory::{
     Attributes, Attrs, AttrsOptions, CursorListing, DepthLimit, DirEntry, DirectoryCursor,
-    WalkControl,
 };
 use vnfs::error::{native_status, transport_kind, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
@@ -38,7 +37,7 @@ pub fn visit(
     dir: &str,
     config: &Config,
     fields: Attributes,
-    callback: impl FnMut(WalkEntry) -> WalkControl,
+    callback: impl FnMut(WalkEntry) -> EntryDecision,
     on_error: impl FnMut(&Path, usize, &vnfs::Error),
 ) -> Option<vnfs::Result<()>> {
     let typed = Path::new(dir);
@@ -78,7 +77,7 @@ fn visit_native_children(
     path: &Path,
     depth: usize,
     config: &Config,
-    callback: &mut impl FnMut(WalkEntry) -> WalkControl,
+    callback: &mut impl FnMut(WalkEntry) -> EntryDecision,
     on_error: &mut impl FnMut(&Path, usize, &io::Error),
 ) -> bool {
     let mut walker = walkdir::WalkDir::new(path)
@@ -93,8 +92,8 @@ fn visit_native_children(
     while let Some(entry) = entries.next() {
         match WalkEntry::from_walkdir_at_depth(entry, Follow::Never, depth) {
             Ok(entry) => match callback(entry) {
-                WalkControl::Stop => return true,
-                WalkControl::SkipSubtree if !config.depth_first => entries.skip_current_dir(),
+                EntryDecision::Stop => return true,
+                EntryDecision::Prune if !config.depth_first => entries.skip_current_dir(),
                 _ => {}
             },
             Err(error) => on_error(
@@ -120,10 +119,10 @@ fn emit_entry(
     depth: usize,
     path: &Path,
     attrs: Attrs,
-    callback: &mut impl FnMut(WalkEntry) -> WalkControl,
-) -> vnfs::Result<WalkControl> {
+    callback: &mut impl FnMut(WalkEntry) -> EntryDecision,
+) -> vnfs::Result<EntryDecision> {
     if depth < config.min_depth || depth > config.max_depth {
-        return Ok(WalkControl::Continue);
+        return Ok(EntryDecision::Continue);
     }
     Ok(callback(WalkEntry::from_vfs(
         paths.render(path)?,
@@ -139,7 +138,7 @@ fn visit_backend<C: Vfsi>(
     vroot: &Path,
     config: &Config,
     fields: Attributes,
-    mut callback: impl FnMut(WalkEntry) -> WalkControl,
+    mut callback: impl FnMut(WalkEntry) -> EntryDecision,
     mut on_error: impl FnMut(&Path, usize, &vnfs::Error),
 ) -> vnfs::Result<()> {
     let limits = client.limits();
@@ -180,12 +179,12 @@ fn visit_backend<C: Vfsi>(
             Some(attrs)
         } else {
             match emit_entry(&paths, config, depth, &path, attrs, &mut callback)? {
-                WalkControl::Stop => {
+                EntryDecision::Stop => {
                     stopped = true;
                     break;
                 }
-                WalkControl::SkipSubtree => continue,
-                WalkControl::Continue => {}
+                EntryDecision::Prune => continue,
+                EntryDecision::Continue => {}
             }
             None
         };
@@ -257,9 +256,10 @@ fn visit_backend<C: Vfsi>(
         {
             for entry in listing.into_entries() {
                 let (path, attrs) = entry.into_parts();
-                if emit_entry(&paths, config, depth + 1, &path, attrs, &mut callback)?
-                    == WalkControl::Stop
-                {
+                if matches!(
+                    emit_entry(&paths, config, depth + 1, &path, attrs, &mut callback)?,
+                    EntryDecision::Stop
+                ) {
                     stopped = true;
                     break 'walk;
                 }
@@ -446,9 +446,9 @@ mod tests {
                     .to_string_lossy()
                     .into_owned();
                 let control = if prune && name == "sub" {
-                    WalkControl::SkipSubtree
+                    EntryDecision::Prune
                 } else {
-                    WalkControl::Continue
+                    EntryDecision::Continue
                 };
                 out.push((name, entry.depth()));
                 control
@@ -524,7 +524,7 @@ mod tests {
             Attributes::MODE,
             |entry| {
                 visited.push(entry.into_path());
-                WalkControl::Continue
+                EntryDecision::Continue
             },
             unexpected_error,
         )
@@ -590,9 +590,9 @@ mod tests {
                     let prune = entry.path() == pruned;
                     visited.push(entry.into_path());
                     if prune {
-                        WalkControl::SkipSubtree
+                        EntryDecision::Prune
                     } else {
-                        WalkControl::Continue
+                        EntryDecision::Continue
                     }
                 },
                 unexpected_error,
@@ -636,7 +636,7 @@ mod tests {
                 assert_eq!(entry.path(), pruned);
                 assert_eq!(entry.depth(), 2);
                 matched += 1;
-                WalkControl::Stop
+                EntryDecision::Stop
             },
             unexpected_error,
         )
@@ -693,7 +693,7 @@ mod tests {
                             outer_vfsi = !native;
                         }
                         visited.push(entry.into_path());
-                        WalkControl::Continue
+                        EntryDecision::Continue
                     },
                     unexpected_error,
                 )
@@ -834,7 +834,7 @@ mod tests {
                 Attributes::MODE,
                 |entry| {
                     depths.push(entry.depth());
-                    WalkControl::Continue
+                    EntryDecision::Continue
                 },
                 unexpected_error,
             );
@@ -875,9 +875,9 @@ mod tests {
             |entry| {
                 visited.push((entry.path().to_owned(), entry.depth()));
                 if entry.path() == Path::new("typed/b") {
-                    WalkControl::Stop
+                    EntryDecision::Stop
                 } else {
-                    WalkControl::SkipSubtree
+                    EntryDecision::Prune
                 }
             },
             unexpected_error,
@@ -903,7 +903,7 @@ mod tests {
             Attributes::MODE,
             |_| {
                 calls += 1;
-                WalkControl::Stop
+                EntryDecision::Stop
             },
             unexpected_error,
         )
@@ -918,7 +918,7 @@ mod tests {
             Attributes::MODE,
             |entry| {
                 assert!(entry.file_type().is_symlink());
-                WalkControl::Continue
+                EntryDecision::Continue
             },
             unexpected_error,
         )
@@ -957,7 +957,7 @@ mod tests {
                                 std::fs::write(&changed, b"replacement").unwrap();
                             }
                         }
-                        WalkControl::Continue
+                        EntryDecision::Continue
                     },
                     |path, depth, error| {
                         assert_eq!(error.raw_os_error(), None);
