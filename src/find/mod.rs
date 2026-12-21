@@ -493,28 +493,8 @@ fn process_dir(
 
     // Fallback is allowed only before matcher effects begin.
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    if vnfs::is_enabled() && config.max_depth == 0 {
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-            eprintln!(
-                "[profile] find_fallback phase=admission reason=root_only matcher_effects=none"
-            );
-        }
-    } else if vnfs::is_enabled() {
-        let fields = matcher.metadata_fields();
-        if vnfs::supports(config, deps, fields) {
-            if let Some(result) = process_vfsi(dir, config, deps, matcher, quit, fields) {
-                return result;
-            }
-            if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-                eprintln!(
-                    "[profile] find_fallback phase=setup reason=unavailable matcher_effects=none"
-                );
-            }
-        } else if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
-            eprintln!(
-                "[profile] find_fallback phase=admission reason=unsupported_mode matcher_effects=none"
-            );
-        }
+    if let Some(result) = process_vfsi(dir, config, deps, matcher, quit) {
+        return result;
     }
 
     let mut walkdir = WalkDir::new(dir)
@@ -578,11 +558,26 @@ fn process_vfsi(
     deps: &dyn Dependencies,
     matcher: &dyn matchers::Matcher,
     quit: &mut bool,
-    fields: ::vnfs::directory::Attributes,
 ) -> Option<i32> {
+    let backend = vnfs::selected()?;
+    let fallback = |phase: &str, reason: &str| {
+        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+            eprintln!("[profile] find_fallback phase={phase} reason={reason} matcher_effects=none");
+        }
+        None
+    };
+    if config.max_depth == 0 {
+        return fallback("admission", "root_only");
+    }
+    let fields = matcher.metadata_fields();
+    if !vnfs::supports(config, deps, fields) {
+        return fallback("admission", "unsupported_mode");
+    }
+
     let mut driver = MatcherDriver::new(deps, dir.as_ref(), config, matcher, quit);
     let mut traversal_errors = false;
-    let result = vnfs::visit(
+    let Some(result) = vnfs::visit(
+        backend,
         dir,
         config,
         fields,
@@ -591,7 +586,9 @@ fn process_vfsi(
             traversal_errors = true;
             report_walk_error(Some(path), &vnfs::walk_error_message(error));
         },
-    )?;
+    ) else {
+        return fallback("setup", "unavailable");
+    };
     if traversal_errors {
         driver.status = 1;
     }

@@ -13,9 +13,19 @@ use vnfs::helpers::{OperandPaths, ResolvePath};
 use vnfs::nfs::NfsBuilder;
 use vnfs::posix::Posix;
 
-pub fn is_enabled() -> bool {
-    matches!(std::env::var("VNFS_IMPL").as_deref(), Ok("dummy" | "nfs"))
+pub enum Backend {
+    Posix,
+    Nfs,
 }
+
+pub fn selected() -> Option<Backend> {
+    match std::env::var("VNFS_IMPL").as_deref() {
+        Ok("dummy") => Some(Backend::Posix),
+        Ok("nfs") => Some(Backend::Nfs),
+        _ => None,
+    }
+}
+
 pub fn supports(config: &Config, deps: &dyn Dependencies, fields: Attributes) -> bool {
     // A regular stdout or stderr file can alias an entry via a hard link.
     // Output and diagnostics can change fields already cached by VFSI.
@@ -34,6 +44,7 @@ pub fn supports(config: &Config, deps: &dyn Dependencies, fields: Attributes) ->
 }
 
 pub fn visit(
+    backend: Backend,
     dir: &str,
     config: &Config,
     fields: Attributes,
@@ -44,8 +55,8 @@ pub fn visit(
     let (base, vroot) = ResolvePath::NoFollow.split_operand(typed).ok()?;
     // Find's CLI depth is independent of the VFSI default depth budget.
     let limits = ResourceLimits::default().with_max_walk_depth(DepthLimit::unlimited());
-    match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("dummy") => Some(visit_backend(
+    match backend {
+        Backend::Posix => Some(visit_backend(
             &Posix::new(&base).ok()?.with_limits(limits),
             typed,
             &vroot,
@@ -54,7 +65,7 @@ pub fn visit(
             callback,
             on_error,
         )),
-        Ok("nfs") => Some(visit_backend(
+        Backend::Nfs => Some(visit_backend(
             &NfsBuilder::from_mount(&base)
                 .ok()?
                 .limits(limits)
@@ -67,7 +78,6 @@ pub fn visit(
             callback,
             on_error,
         )),
-        _ => None,
     }
 }
 
