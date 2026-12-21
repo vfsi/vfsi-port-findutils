@@ -38,8 +38,8 @@ pub fn visit(
     config: &Config,
     fields: Attributes,
     callback: impl FnMut(WalkEntry) -> EntryDecision,
-    on_error: impl FnMut(&Path, usize, &vnfs::Error),
-) -> Option<vnfs::Result<()>> {
+    on_error: impl FnMut(&Path, usize, &io::Error),
+) -> Option<io::Result<()>> {
     let typed = Path::new(dir);
     let (base, vroot) = ResolvePath::NoFollow.split_operand(typed).ok()?;
     // Find's CLI depth is independent of the VFSI default depth budget.
@@ -120,7 +120,7 @@ fn emit_entry(
     path: &Path,
     attrs: Attrs,
     callback: &mut impl FnMut(WalkEntry) -> EntryDecision,
-) -> vnfs::Result<EntryDecision> {
+) -> io::Result<EntryDecision> {
     if depth < config.min_depth || depth > config.max_depth {
         return Ok(EntryDecision::Continue);
     }
@@ -139,8 +139,8 @@ fn visit_backend<C: Vfsi>(
     config: &Config,
     fields: Attributes,
     mut callback: impl FnMut(WalkEntry) -> EntryDecision,
-    mut on_error: impl FnMut(&Path, usize, &vnfs::Error),
-) -> vnfs::Result<()> {
+    mut on_error: impl FnMut(&Path, usize, &io::Error),
+) -> io::Result<()> {
     let limits = client.limits();
     let options = limits
         .directory_options()
@@ -353,7 +353,7 @@ fn sort_siblings(entries: &mut [DirEntry]) {
 mod tests {
     use super::*;
     use std::path::PathBuf;
-    fn unexpected_error(path: &Path, depth: usize, error: &vnfs::Error) {
+    fn unexpected_error(path: &Path, depth: usize, error: &io::Error) {
         panic!(
             "unexpected traversal error at {} depth {depth}: {error}",
             path.display()
