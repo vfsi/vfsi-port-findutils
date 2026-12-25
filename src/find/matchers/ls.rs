@@ -312,7 +312,7 @@ mod tests {
             let entry = WalkEntry::new(&path, depth, Follow::Never);
             assert!(Ls::new(None).matches(&entry, &mut io));
             assert_eq!(io.exit_code(), status);
-            assert!(deps.get_output_as_string().is_empty());
+            assert_eq!(deps.get_output_as_string(), "");
         }
     }
 }
