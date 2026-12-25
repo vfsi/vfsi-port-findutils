@@ -71,12 +71,11 @@ impl Ls {
     fn print(
         &self,
         file_info: &WalkEntry,
+        metadata: &super::Meta,
         matcher_io: &mut MatcherIO,
         mut out: impl Write,
         print_error_message: bool,
     ) {
-        let metadata = file_info.metadata().unwrap();
-
         let (inode_number, nlink, uid, gid, mode, blocks) = match (|| -> std::io::Result<_> {
             Ok((
                 metadata.ino()?,
@@ -185,14 +184,13 @@ impl Ls {
     fn print(
         &self,
         file_info: &WalkEntry,
+        metadata: &super::Meta,
         matcher_io: &mut MatcherIO,
         mut out: impl Write,
         print_error_message: bool,
     ) {
         // Non-Unix targets (Windows, wasm, ...) don't expose inode, owner,
         // group or Unix permission bits, so those columns are left blank.
-        let metadata = file_info.metadata().unwrap();
-
         let inode_number = 0;
         let size = metadata
             .len()
@@ -265,11 +263,26 @@ impl Matcher for Ls {
     }
 
     fn matches(&self, file_info: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
+        let metadata = match file_info.metadata() {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                if !(matcher_io.ignore_readdir_race()
+                    && file_info.depth() > 0
+                    && error.is_not_found())
+                {
+                    let message = uucore::error::strip_errno(&std::io::Error::from(&error));
+                    crate::find::report_walk_error(Some(file_info.path()), &message);
+                    matcher_io.set_exit_code(1);
+                }
+                return true;
+            }
+        };
         if let Some(file) = &self.output_file {
-            self.print(file_info, matcher_io, file, true);
+            self.print(file_info, metadata, matcher_io, file, true);
         } else {
             self.print(
                 file_info,
+                metadata,
                 matcher_io,
                 &mut *matcher_io.deps.get_output().borrow_mut(),
                 false,
@@ -280,5 +293,26 @@ impl Matcher for Ls {
 
     fn has_side_effects(&self) -> bool {
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::find::{matchers::Follow, tests::FakeDependencies};
+
+    #[test]
+    fn ls_only_ignores_missing_descendants_when_requested() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("missing");
+        for (depth, ignore, status) in [(1, true, 0), (1, false, 1), (0, true, 1)] {
+            let deps = FakeDependencies::new();
+            let mut io = deps.new_matcher_io();
+            io.set_ignore_readdir_race(ignore);
+            let entry = WalkEntry::new(&path, depth, Follow::Never);
+            assert!(Ls::new(None).matches(&entry, &mut io));
+            assert_eq!(io.exit_code(), status);
+            assert!(deps.get_output_as_string().is_empty());
+        }
     }
 }
