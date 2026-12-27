@@ -10,20 +10,16 @@ use vnfs::directory::{
 use vnfs::error::{native_status, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
 use vnfs::helpers::{OperandPaths, ResolvePath};
-use vnfs::nfs::NfsBuilder;
+use vnfs::mounted::{Backend, MountSession};
+#[cfg(test)]
 use vnfs::posix::Posix;
 
 #[cfg(test)]
 use vnfs::{directory::DirEntry, files::ScalarExt};
 
-pub enum Backend {
-    Posix,
-    Nfs,
-}
-
 pub fn selected() -> Option<Backend> {
     match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("local" | "dummy") => Some(Backend::Posix),
+        Ok("local" | "dummy") => Some(Backend::Local),
         Ok("nfs") => Some(Backend::Nfs),
         _ => None,
     }
@@ -55,33 +51,14 @@ pub fn visit(
     on_error: impl FnMut(&Path, usize, &io::Error),
 ) -> Option<io::Result<()>> {
     let typed = Path::new(dir);
-    let (base, vroot) = ResolvePath::NoFollow.split_operand(typed).ok()?;
+
     // Find's CLI depth is independent of the VFSI default depth budget.
     let limits = ResourceLimits::default().with_max_walk_depth(DepthLimit::unlimited());
-    match backend {
-        Backend::Posix => Some(visit_backend(
-            &Posix::new(&base).ok()?.with_limits(limits),
-            typed,
-            &vroot,
-            config,
-            fields,
-            callback,
-            on_error,
-        )),
-        Backend::Nfs => Some(visit_backend(
-            &NfsBuilder::from_mount(&base)
-                .ok()?
-                .limits(limits)
-                .connect()
-                .ok()?,
-            typed,
-            &vroot,
-            config,
-            fields,
-            callback,
-            on_error,
-        )),
-    }
+    let (session, vroot) =
+        MountSession::for_operand(typed, ResolvePath::NoFollow, backend, limits).ok()?;
+    Some(vnfs::with_mount!(session, |fs| visit_backend(
+        fs, typed, &vroot, config, fields, callback, on_error
+    )))
 }
 
 /// Follow the native walk under an over-budget directory. Its root was
