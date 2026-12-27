@@ -185,7 +185,7 @@ fn visit_backend<C: Vfsi>(
         let depth = task.depth;
         let descend = attrs.is_dir() && !task.leaving && depth < config.max_depth;
         // A postorder directory needs its metadata only on the return visit.
-        let leave_attrs = if descend && config.depth_first {
+        let leave_attrs = if descend && config.depth_first && depth >= config.min_depth {
             Some(attrs)
         } else {
             match emit_entry(&paths, config, depth, &path, attrs, &mut callback)? {
@@ -207,9 +207,9 @@ fn visit_backend<C: Vfsi>(
             }
             // Reserve a pending Leave entry before staging children in
             // postorder. Only paths still on the stack consume the budget.
-            let retained_entries = pending.len() + usize::from(config.depth_first);
+            let retained_entries = pending.len() + usize::from(leave_attrs.is_some());
             let retained_path_bytes = pending_path_bytes
-                + if config.depth_first {
+                + if leave_attrs.is_some() {
                     task_path_bytes
                 } else {
                     0
@@ -257,7 +257,7 @@ fn visit_backend<C: Vfsi>(
             });
         }
         if config.sorted_output {
-            sort_siblings(&mut listing.entries);
+            DirEntry::sort_by_file_name(&mut listing.entries);
         }
         // At the depth limit directories are leaves too. Emit these entries
         // directly in listing order without staging a DFS frontier.
@@ -333,32 +333,6 @@ pub fn walk_error_message(error: &io::Error) -> String {
     )
 }
 
-// With an identical raw parent prefix, byte order is filename order.
-// Check once per entry instead of parsing two names per comparison.
-fn sibling_prefix(path: &Path) -> Option<&[u8]> {
-    use std::os::unix::ffi::OsStrExt;
-    path.as_os_str()
-        .as_bytes()
-        .strip_suffix(path.file_name()?.as_bytes())
-}
-
-fn sort_siblings(entries: &mut [DirEntry]) {
-    let prefix = entries
-        .first()
-        .and_then(|entry| sibling_prefix(entry.path()));
-    if prefix.is_some()
-        && entries
-            .iter()
-            .skip(1)
-            .all(|entry| sibling_prefix(entry.path()) == prefix)
-    {
-        entries.sort_by(|a, b| a.path().as_os_str().cmp(b.path().as_os_str()));
-    } else {
-        // Equivalent parents can have different spellings, such as /dir//.
-        entries.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,7 +356,7 @@ mod tests {
             let mut entries = names.map(|bytes| {
                 DirEntry::new(std::ffi::OsStr::from_bytes(bytes).into(), attrs.clone())
             });
-            sort_siblings(&mut entries);
+            DirEntry::sort_by_file_name(&mut entries);
             assert_eq!(
                 entries.map(|entry| entry.into_parts().0),
                 [names[1], names[0], names[2]]
@@ -509,6 +483,36 @@ mod tests {
         .iter()
         .all(|x| x.1 >= 2));
     }
+    #[test]
+    fn postorder_skips_frontier_slots_for_unreported_ancestors() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("a")).unwrap();
+        std::fs::write(root.path().join("a/file"), b"").unwrap();
+        let client = Posix::new(root.path())
+            .unwrap()
+            .with_limits(ResourceLimits::new().with_max_directory_entries(1));
+        // A native fallback cannot resolve this display-only root.
+        let mut visited = Vec::new();
+        visit_backend(
+            &client,
+            Path::new("typed"),
+            Path::new("/"),
+            &Config {
+                depth_first: true,
+                min_depth: 2,
+                ..Config::default()
+            },
+            Attributes::MODE,
+            |entry| {
+                visited.push(entry.into_path());
+                EntryDecision::Continue
+            },
+            unexpected_error,
+        )
+        .unwrap();
+        assert_eq!(visited, [Path::new("typed/a/file")]);
+    }
+
     #[test]
     fn cumulative_client_listing_limits_do_not_restrict_find() {
         let root = tempfile::tempdir().unwrap();
