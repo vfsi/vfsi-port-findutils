@@ -20,7 +20,7 @@ pub enum Backend {
 
 pub fn selected() -> Option<Backend> {
     match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("dummy") => Some(Backend::Posix),
+        Ok("local" | "dummy") => Some(Backend::Posix),
         Ok("nfs") => Some(Backend::Nfs),
         _ => None,
     }

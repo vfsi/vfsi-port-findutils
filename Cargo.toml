@@ -35,7 +35,7 @@ vnfs = { version = "=0.0.59", features = ["posix"], optional = true }
 
 [features]
 # Opt-in VFSI/NFS traversal for find (Linux only). Selected at runtime with
-# VNFS_IMPL=dummy|nfs; unsupported modes fall back to std::fs.
+# VNFS_IMPL=local|nfs; unsupported modes fall back to std::fs.
 vnfs = ["dep:vnfs"]
 
 # uucore depends on rustix without its `std` feature, which leaves

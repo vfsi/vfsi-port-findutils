@@ -52,7 +52,7 @@ metadata-heavy walk makes far fewer round trips.
 At runtime, the `VNFS_IMPL` environment variable selects the backend:
 
 - unset — the standard `std::fs`/`walkdir` traversal (default);
-- `dummy` — the local filesystem through the VFSI API;
+- `local` (formerly `dummy`, still accepted) — the local filesystem through the VFSI API;
 - `nfs` — the NFS server hosting the search root.
 
 Only the default `-P` mode (do not follow symlinks) and searches without `-x`

@@ -13,13 +13,13 @@ with tempfile.TemporaryDirectory(prefix="vfsi-find-") as directory:
     (root / "alias").symlink_to("sub")
     for expression in [["-printf", "%p %D %F %i %U %G %m %n %s\\n"], ["-maxdepth", "0"], ["-maxdepth", "0", "-sorted", "-print"], ["-depth"], ["-name", "sub", "-prune", "-o", "-print"], ["-size", "4c"]]:
         results = []
-        for mode in ["off", "dummy"]:
+        for mode in ["off", "local"]:
             result = subprocess.run([str(binary), str(root), *expression], capture_output=True,
                 env=dict(os.environ, LC_ALL="C", VNFS_IMPL=mode, VNFS_PROFILE="1"))
             assert result.returncode == 0, result.stderr
             if "-maxdepth" in expression:
                 assert result.stdout.splitlines() == [os.fsencode(root)], result.stdout
-            if mode == "dummy":
+            if mode == "local":
                 marker = b"reason=root_only" if "-maxdepth" in expression else b"find_walk_completed"
                 assert marker in result.stderr, result.stderr
             results.append(sorted(result.stdout.splitlines()))
