@@ -228,42 +228,20 @@ pub trait ChangeTime {
 #[cfg(unix)]
 impl ChangeTime for Metadata {
     fn changed(&self) -> std::io::Result<SystemTime> {
-        let ctime_sec = self.ctime();
-        let ctime_nsec = self.ctime_nsec() as u32;
-        let ctime = if ctime_sec >= 0 {
-            UNIX_EPOCH + std::time::Duration::new(ctime_sec as u64, ctime_nsec)
+        let seconds = self.ctime();
+        let delta = Duration::from_secs(seconds.unsigned_abs());
+        let base = if seconds < 0 {
+            UNIX_EPOCH.checked_sub(delta)
         } else {
-            UNIX_EPOCH - std::time::Duration::new(-ctime_sec as u64, ctime_nsec)
+            UNIX_EPOCH.checked_add(delta)
         };
-        Ok(ctime)
+        base.and_then(|t| t.checked_add(Duration::from_nanos(self.ctime_nsec() as u64)))
+            .ok_or_else(|| std::io::ErrorKind::Unsupported.into())
     }
 }
 
 #[cfg(not(unix))]
 impl ChangeTime for Metadata {
-    fn changed(&self) -> std::io::Result<SystemTime> {
-        // Rust's stdlib doesn't (yet) expose ChangeTime on Windows
-        // https://github.com/rust-lang/rust/issues/121478
-        Err(std::io::Error::from(std::io::ErrorKind::Unsupported))
-    }
-}
-
-#[cfg(unix)]
-impl ChangeTime for Meta {
-    fn changed(&self) -> std::io::Result<SystemTime> {
-        let ctime_sec = self.ctime()?;
-        let ctime_nsec = self.ctime_nsec()? as u32;
-        let ctime = if ctime_sec >= 0 {
-            UNIX_EPOCH + std::time::Duration::new(ctime_sec as u64, ctime_nsec)
-        } else {
-            UNIX_EPOCH - std::time::Duration::new(-ctime_sec as u64, ctime_nsec)
-        };
-        Ok(ctime)
-    }
-}
-
-#[cfg(not(unix))]
-impl ChangeTime for Meta {
     fn changed(&self) -> std::io::Result<SystemTime> {
         // Rust's stdlib doesn't (yet) expose ChangeTime on Windows
         // https://github.com/rust-lang/rust/issues/121478

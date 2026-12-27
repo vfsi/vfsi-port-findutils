@@ -4,12 +4,13 @@ use std::cell::OnceCell;
 use std::error::Error;
 use std::ffi::OsStr;
 use std::fmt::{self, Display, Formatter};
-use std::fs::{self, Metadata};
+use std::fs;
 use std::io::{self, ErrorKind};
 #[cfg(unix)]
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::FileTypeExt;
+#[cfg(all(unix, any(test, not(all(target_os = "linux", feature = "vnfs")))))]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
 
 use walkdir::DirEntry;
 
@@ -88,23 +89,6 @@ impl From<fs::FileType> for FileType {
 pub type VfsMeta = vnfs::directory::Attrs;
 
 #[cfg(all(target_os = "linux", feature = "vnfs"))]
-fn system_time_parts(time: std::time::SystemTime) -> (i64, u32) {
-    use std::time::UNIX_EPOCH;
-    match time.duration_since(UNIX_EPOCH) {
-        Ok(duration) => (duration.as_secs() as i64, duration.subsec_nanos()),
-        Err(error) => {
-            let duration = error.duration();
-            let seconds = duration.as_secs() as i64;
-            if duration.subsec_nanos() == 0 {
-                (-seconds, 0)
-            } else {
-                (-seconds - 1, 1_000_000_000 - duration.subsec_nanos())
-            }
-        }
-    }
-}
-
-#[cfg(all(target_os = "linux", feature = "vnfs"))]
 impl From<vnfs::directory::FileType> for FileType {
     fn from(t: vnfs::directory::FileType) -> Self {
         match t {
@@ -120,261 +104,104 @@ impl From<vnfs::directory::FileType> for FileType {
     }
 }
 
-/// Metadata for a walked entry: either the kernel's `std::fs::Metadata` or the
-/// fields carried by a VFSI/NFS directory listing.
+#[cfg(all(target_os = "linux", feature = "vnfs"))]
+pub use vnfs::helpers::Metadata as Meta;
+
+/// Keep the native build independent of the optional VFSI SDK.
+#[cfg(not(all(target_os = "linux", feature = "vnfs")))]
 #[derive(Clone, Debug)]
 pub enum Meta {
-    Std(Metadata),
-    #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    Vfs(VfsMeta),
+    Std(fs::Metadata),
 }
 
+#[cfg(not(all(target_os = "linux", feature = "vnfs")))]
 impl Meta {
-    pub fn file_type(&self) -> FileType {
-        match self {
-            Self::Std(m) => m.file_type().into(),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v.file_type().into(),
-        }
+    fn native(&self) -> &fs::Metadata {
+        let Self::Std(m) = self;
+        m
+    }
+
+    pub fn file_type(&self) -> fs::FileType {
+        self.native().file_type()
     }
 
     pub fn is_dir(&self) -> bool {
-        self.file_type().is_dir()
+        self.native().is_dir()
     }
 
     pub fn is_file(&self) -> bool {
-        self.file_type().is_file()
+        self.native().is_file()
     }
 
     pub fn is_symlink(&self) -> bool {
-        self.file_type().is_symlink()
+        self.native().is_symlink()
     }
 
     #[allow(clippy::len_without_is_empty)]
     pub fn len(&self) -> io::Result<u64> {
-        match self {
-            Self::Std(m) => Ok(m.len()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v.len().ok_or_else(|| {
-                io::Error::new(ErrorKind::Unsupported, "file size was not supplied")
-            }),
-        }
-    }
-
-    /// `st_size`, mirroring `std::os::unix::fs::MetadataExt::size`.
-    #[cfg(unix)]
-    pub fn size(&self) -> io::Result<u64> {
-        self.len()
+        Ok(self.native().len())
     }
 
     #[cfg(unix)]
     pub fn mode(&self) -> io::Result<u32> {
-        match self {
-            Self::Std(m) => Ok(m.mode()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .mode()
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "mode was not supplied")),
-        }
+        Ok(self.native().mode())
     }
 
     #[cfg(unix)]
     pub fn uid(&self) -> io::Result<u32> {
-        match self {
-            Self::Std(m) => Ok(m.uid()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .uid()
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "uid was not supplied")),
-        }
+        Ok(self.native().uid())
     }
 
     #[cfg(unix)]
     pub fn gid(&self) -> io::Result<u32> {
-        match self {
-            Self::Std(m) => Ok(m.gid()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .gid()
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "gid was not supplied")),
-        }
+        Ok(self.native().gid())
     }
 
     #[cfg(unix)]
     pub fn nlink(&self) -> io::Result<u64> {
-        match self {
-            Self::Std(m) => Ok(m.nlink()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .nlink()
-                .map(u64::from)
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "nlink was not supplied")),
-        }
+        Ok(self.native().nlink())
     }
 
     #[cfg(unix)]
     pub fn ino(&self) -> io::Result<u64> {
-        match self {
-            Self::Std(m) => Ok(m.ino()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .file_id()
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "file_id was not supplied")),
-        }
+        Ok(self.native().ino())
     }
 
     #[cfg(unix)]
     pub fn blocks(&self) -> io::Result<u64> {
-        match self {
-            Self::Std(m) => Ok(m.blocks()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .blocks()
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "blocks was not supplied")),
-        }
+        Ok(self.native().blocks())
     }
 
     #[cfg(unix)]
     pub fn dev(&self) -> io::Result<u64> {
-        match self {
-            Self::Std(m) => Ok(m.dev()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(_) => Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "kernel device identity requires native metadata",
-            )),
-        }
+        Ok(self.native().dev())
     }
 
     #[cfg(unix)]
-    pub fn atime(&self) -> io::Result<i64> {
-        match self {
-            Self::Std(m) => Ok(m.atime()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .accessed()
-                .map(|t| system_time_parts(t).0)
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "accessed was not supplied")),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn atime_nsec(&self) -> io::Result<i64> {
-        match self {
-            Self::Std(m) => Ok(m.atime_nsec()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .accessed()
-                .map(|t| i64::from(system_time_parts(t).1))
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "accessed was not supplied")),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn mtime(&self) -> io::Result<i64> {
-        match self {
-            Self::Std(m) => Ok(m.mtime()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .modified()
-                .map(|t| system_time_parts(t).0)
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "modified was not supplied")),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn mtime_nsec(&self) -> io::Result<i64> {
-        match self {
-            Self::Std(m) => Ok(m.mtime_nsec()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .modified()
-                .map(|t| i64::from(system_time_parts(t).1))
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "modified was not supplied")),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn ctime(&self) -> io::Result<i64> {
-        match self {
-            Self::Std(m) => Ok(m.ctime()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .changed()
-                .map(|t| system_time_parts(t).0)
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "changed was not supplied")),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn ctime_nsec(&self) -> io::Result<i64> {
-        match self {
-            Self::Std(m) => Ok(m.ctime_nsec()),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v
-                .changed()
-                .map(|t| i64::from(system_time_parts(t).1))
-                .ok_or_else(|| io::Error::new(ErrorKind::Unsupported, "changed was not supplied")),
-        }
-    }
-
-    #[cfg(unix)]
-    pub fn permissions(&self) -> io::Result<Perms> {
-        Ok(Perms(self.mode()? & 0o7777))
+    pub fn rdev(&self) -> io::Result<u64> {
+        Ok(self.native().rdev())
     }
 
     #[cfg(windows)]
     pub fn file_attributes(&self) -> u32 {
         use std::os::windows::fs::MetadataExt;
-        match self {
-            Self::Std(m) => m.file_attributes(),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(_) => 0,
-        }
+        self.native().file_attributes()
     }
 
-    pub fn modified(&self) -> io::Result<SystemTime> {
-        match self {
-            Self::Std(m) => m.modified(),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v.modified().ok_or_else(|| {
-                io::Error::new(ErrorKind::Unsupported, "modification time was not supplied")
-            }),
-        }
+    pub fn modified(&self) -> io::Result<std::time::SystemTime> {
+        self.native().modified()
     }
 
-    pub fn accessed(&self) -> io::Result<SystemTime> {
-        match self {
-            Self::Std(m) => m.accessed(),
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(v) => v.accessed().ok_or_else(|| {
-                io::Error::new(ErrorKind::Unsupported, "access time was not supplied")
-            }),
-        }
+    pub fn accessed(&self) -> io::Result<std::time::SystemTime> {
+        self.native().accessed()
     }
 
-    pub fn created(&self) -> io::Result<SystemTime> {
-        match self {
-            Self::Std(m) => m.created(),
-            // NFS does not expose a creation timestamp here.
-            #[cfg(all(target_os = "linux", feature = "vnfs"))]
-            Self::Vfs(_) => Err(io::Error::new(
-                ErrorKind::Unsupported,
-                "creation time is not available",
-            )),
-        }
+    pub fn created(&self) -> io::Result<std::time::SystemTime> {
+        self.native().created()
     }
-}
 
-/// Permission bits extracted from an entry's metadata.
-#[cfg(unix)]
-#[derive(Clone, Copy, Debug)]
-pub struct Perms(u32);
-
-#[cfg(unix)]
-impl Perms {
-    pub fn mode(self) -> u32 {
-        self.0
+    pub fn changed(&self) -> io::Result<std::time::SystemTime> {
+        super::time::ChangeTime::changed(self.native())
     }
 }
 
@@ -680,7 +507,9 @@ impl WalkEntry {
     /// Get the file type of this entry.
     pub fn file_type(&self) -> FileType {
         match &self.inner {
-            Entry::Explicit(_, _) => self.metadata().map_or(FileType::Unknown, Meta::file_type),
+            Entry::Explicit(_, _) => self
+                .metadata()
+                .map_or(FileType::Unknown, |m| m.file_type().into()),
             Entry::WalkDir(ent, _) => ent.file_type().into(),
         }
     }
@@ -730,7 +559,10 @@ mod vfsi_metadata_tests {
         ] {
             assert_eq!(missing.unwrap_err().kind(), ErrorKind::Unsupported);
         }
-        assert_eq!(metadata.ctime().unwrap_err().kind(), ErrorKind::Unsupported);
+        assert_eq!(
+            metadata.changed().unwrap_err().kind(),
+            ErrorKind::Unsupported
+        );
         assert_eq!(
             entry.device().unwrap(),
             std::fs::symlink_metadata(&path).unwrap().dev()

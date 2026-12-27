@@ -620,15 +620,7 @@ fn format_directive<'entry>(
         #[cfg(not(unix))]
         FormatDirective::ChangeTime(tf) => tf.apply(meta()?.modified()?)?,
         #[cfg(unix)]
-        FormatDirective::ChangeTime(tf) => {
-            use std::time::Duration;
-
-            let meta = meta()?;
-            let ctime = SystemTime::UNIX_EPOCH
-                + Duration::from_secs(meta.ctime()? as u64)
-                + Duration::from_nanos(meta.ctime_nsec()? as u64);
-            tf.apply(ctime)?
-        }
+        FormatDirective::ChangeTime(tf) => tf.apply(meta()?.changed()?)?,
 
         FormatDirective::Depth => file_info.depth().to_string().into(),
 

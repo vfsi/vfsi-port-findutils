@@ -113,10 +113,8 @@ impl Matcher for PermMatcher {
                 } else {
                     self.file_pattern
                 };
-                match metadata.permissions() {
-                    Ok(permissions) => self
-                        .comparison_type
-                        .mode_bits_match(pattern, permissions.mode()),
+                match metadata.mode() {
+                    Ok(mode) => self.comparison_type.mode_bits_match(pattern, mode & 0o7777),
                     Err(error) => {
                         let _ = writeln!(
                             &mut stderr(),

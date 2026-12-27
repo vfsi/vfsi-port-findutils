@@ -97,7 +97,7 @@ impl Ls {
                 return;
             }
         };
-        let size = match metadata.size() {
+        let size = match metadata.len() {
             Ok(size) => size,
             Err(error) => {
                 let _ = writeln!(
@@ -115,18 +115,14 @@ impl Ls {
         let user = super::names::user_name(uid);
         let group = super::names::group_name(gid);
         // Device nodes show their major and minor numbers in the size column.
-        let rdev = match metadata.file_type() {
+        let rdev = match super::FileType::from(metadata.file_type()) {
             super::FileType::CharDevice | super::FileType::BlockDevice => {
                 use std::os::unix::fs::MetadataExt;
-                match metadata {
-                    super::Meta::Std(metadata) => Some(metadata.rdev()),
-                    #[cfg(all(target_os = "linux", feature = "vnfs"))]
-                    super::Meta::Vfs(metadata) => metadata.device_id().or_else(|| {
-                        std::fs::symlink_metadata(file_info.path())
-                            .ok()
-                            .map(|metadata| metadata.rdev())
-                    }),
-                }
+                metadata.rdev().ok().or_else(|| {
+                    std::fs::symlink_metadata(file_info.path())
+                        .ok()
+                        .map(|metadata| metadata.rdev())
+                })
             }
             _ => None,
         };
