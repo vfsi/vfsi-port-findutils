@@ -10,20 +10,13 @@ use vnfs::directory::{
 use vnfs::error::{native_status, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
 use vnfs::helpers::{OperandPaths, ResolvePath};
-use vnfs::mounted::{Backend, MountSession};
+pub use vnfs::mounted::Backend;
+use vnfs::mounted::MountSession;
 #[cfg(test)]
 use vnfs::posix::Posix;
 
 #[cfg(test)]
 use vnfs::{directory::DirEntry, files::ScalarExt};
-
-pub fn selected() -> Option<Backend> {
-    match std::env::var("VNFS_IMPL").as_deref() {
-        Ok("local" | "dummy") => Some(Backend::Local),
-        Ok("nfs") => Some(Backend::Nfs),
-        _ => None,
-    }
-}
 
 pub fn supports(config: &Config, deps: &dyn Dependencies, fields: Attributes) -> bool {
     // A regular stdout or stderr file can alias an entry via a hard link.

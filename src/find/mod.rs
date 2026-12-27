@@ -556,7 +556,7 @@ fn process_vfsi(
     matcher: &dyn matchers::Matcher,
     quit: &mut bool,
 ) -> Option<i32> {
-    let backend = vnfs::selected()?;
+    let backend = vnfs::Backend::from_env()?;
     let fallback = |phase: &str, reason: &str| {
         if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
             eprintln!("[profile] find_fallback phase={phase} reason={reason} matcher_effects=none");
