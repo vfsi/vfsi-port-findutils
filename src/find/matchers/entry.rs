@@ -432,6 +432,11 @@ impl WalkEntry {
     /// Get the name of this entry.
     pub fn file_name(&self) -> &OsStr {
         match &self.inner {
+            // Match walkdir for roots such as "./" or "dir/.." without a normal basename.
+            #[cfg(all(target_os = "linux", feature = "vnfs"))]
+            Entry::Explicit(path, 0) if matches!(self.meta.get(), Some(Ok(Meta::Vfs(_)))) => {
+                path.file_name().unwrap_or_else(|| path.as_os_str())
+            }
             Entry::Explicit(path, _) => {
                 // Path::file_name() only works if the last component is normal
                 path.components()
@@ -537,6 +542,25 @@ mod vfsi_metadata_tests {
     use vnfs::directory::{Attributes, AttrsOptions};
     use vnfs::posix::Posix;
     use vnfs::ScalarExt;
+
+    #[test]
+    fn vector_root_names_match_walkdir_for_non_normal_components() {
+        let fs = Posix::new(".").unwrap();
+        let attrs = fs.attrs_with("/", Attributes::MODE).unwrap();
+        for path in ["./", "src/..", "src/../.", "src/"] {
+            let native = walkdir::WalkDir::new(path)
+                .into_iter()
+                .next()
+                .unwrap()
+                .unwrap();
+            let entry = WalkEntry::from_vfs(path, 0, Follow::Never, attrs.clone());
+            assert_eq!(entry.file_name(), native.file_name(), "{path}");
+        }
+        for follow in [Follow::Roots, Follow::Always] {
+            let entry = WalkEntry::new("src/..", 0, follow);
+            assert_eq!(entry.file_name(), OsStr::new(".."));
+        }
+    }
 
     #[test]
     fn absent_integer_fields_and_device_identity_are_not_zero() {
