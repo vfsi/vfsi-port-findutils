@@ -13,6 +13,16 @@ use std::error::Error;
 use std::path::Path;
 
 use super::{Matcher, MatcherIO, WalkEntry};
+#[cfg(all(target_os = "linux", feature = "vnfs"))]
+use vnfs::directory::Attributes;
+
+// Plan for every branch even when evaluation can short-circuit.
+#[cfg(all(target_os = "linux", feature = "vnfs"))]
+fn combined_fields(matchers: &[Box<dyn Matcher>]) -> Attributes {
+    matchers
+        .iter()
+        .fold(Attributes::MODE, |fields, m| fields | m.metadata_fields())
+}
 
 /// The error for binary operator `arg` used with no expression before it.
 pub(super) fn nothing_before_operator_error(arg: &str) -> Box<dyn Error> {
@@ -38,12 +48,8 @@ impl AndMatcher {
 
 impl Matcher for AndMatcher {
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    fn metadata_fields(&self) -> vnfs::directory::Attributes {
-        self.submatchers
-            .iter()
-            .fold(vnfs::directory::Attributes::MODE, |fields, m| {
-                fields | m.metadata_fields()
-            })
+    fn metadata_fields(&self) -> Attributes {
+        combined_fields(&self.submatchers)
     }
     /// Returns true if all sub-matchers return true. Short-circuiting does take
     /// place. If the nth sub-matcher returns false, then we immediately return
@@ -122,12 +128,8 @@ impl OrMatcher {
 
 impl Matcher for OrMatcher {
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    fn metadata_fields(&self) -> vnfs::directory::Attributes {
-        self.submatchers
-            .iter()
-            .fold(vnfs::directory::Attributes::MODE, |fields, m| {
-                fields | m.metadata_fields()
-            })
+    fn metadata_fields(&self) -> Attributes {
+        combined_fields(&self.submatchers)
     }
     /// Returns true if any sub-matcher returns true. Short-circuiting does take
     /// place. If the nth sub-matcher returns true, then we immediately return
@@ -225,12 +227,8 @@ impl ListMatcher {
 
 impl Matcher for ListMatcher {
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    fn metadata_fields(&self) -> vnfs::directory::Attributes {
-        self.submatchers
-            .iter()
-            .fold(vnfs::directory::Attributes::MODE, |fields, m| {
-                fields | m.metadata_fields()
-            })
+    fn metadata_fields(&self) -> Attributes {
+        combined_fields(&self.submatchers)
     }
     /// Calls matches on all submatcher objects, with no short-circuiting.
     /// Returns the result of the call to the final submatcher
@@ -334,8 +332,8 @@ pub struct TrueMatcher;
 
 impl Matcher for TrueMatcher {
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    fn metadata_fields(&self) -> vnfs::directory::Attributes {
-        vnfs::directory::Attributes::MODE
+    fn metadata_fields(&self) -> Attributes {
+        Attributes::MODE
     }
     fn matches(&self, _dir_entry: &WalkEntry, _: &mut MatcherIO) -> bool {
         true
@@ -347,8 +345,8 @@ pub struct FalseMatcher;
 
 impl Matcher for FalseMatcher {
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    fn metadata_fields(&self) -> vnfs::directory::Attributes {
-        vnfs::directory::Attributes::MODE
+    fn metadata_fields(&self) -> Attributes {
+        Attributes::MODE
     }
     fn matches(&self, _dir_entry: &WalkEntry, _: &mut MatcherIO) -> bool {
         false
@@ -370,7 +368,7 @@ impl NotMatcher {
 
 impl Matcher for NotMatcher {
     #[cfg(all(target_os = "linux", feature = "vnfs"))]
-    fn metadata_fields(&self) -> vnfs::directory::Attributes {
+    fn metadata_fields(&self) -> Attributes {
         self.submatcher.metadata_fields()
     }
     fn matches(&self, dir_entry: &WalkEntry, matcher_io: &mut MatcherIO) -> bool {
