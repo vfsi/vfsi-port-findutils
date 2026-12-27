@@ -5,13 +5,16 @@ use super::{Config, Dependencies, EntryDecision, Follow};
 use std::io::{self, ErrorKind};
 use std::path::Path;
 use vnfs::directory::{
-    Attributes, Attrs, AttrsOptions, CursorListing, DepthLimit, DirEntry, DirectoryCursor,
+    Attributes, DepthLimit, TraversalCompletion, WalkBudget, WalkControl, WalkOptions,
 };
-use vnfs::error::{native_status, transport_kind, StatusCode};
-use vnfs::files::{ResourceLimits, ScalarExt, Vfsi, VfsiExt};
+use vnfs::error::{native_status, StatusCode};
+use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
 use vnfs::helpers::{OperandPaths, ResolvePath};
 use vnfs::nfs::NfsBuilder;
 use vnfs::posix::Posix;
+
+#[cfg(test)]
+use vnfs::{directory::DirEntry, files::ScalarExt};
 
 pub enum Backend {
     Posix,
@@ -116,32 +119,6 @@ fn visit_native_children(
     false
 }
 
-struct PendingEntry {
-    entry: DirEntry,
-    depth: usize,
-    seed: Option<DirectoryCursor>,
-    leaving: bool,
-}
-
-fn emit_entry(
-    paths: &OperandPaths<'_>,
-    config: &Config,
-    depth: usize,
-    path: &Path,
-    attrs: Attrs,
-    callback: &mut impl FnMut(WalkEntry) -> EntryDecision,
-) -> io::Result<EntryDecision> {
-    if depth < config.min_depth || depth > config.max_depth {
-        return Ok(EntryDecision::Continue);
-    }
-    Ok(callback(WalkEntry::from_vfs(
-        paths.render(path)?,
-        depth,
-        Follow::Never,
-        attrs,
-    )))
-}
-
 fn visit_backend<C: Vfsi>(
     client: &C,
     typed: &Path,
@@ -152,19 +129,21 @@ fn visit_backend<C: Vfsi>(
     mut on_error: impl FnMut(&Path, usize, &io::Error),
 ) -> io::Result<()> {
     let limits = client.limits();
-    let options = limits
-        .directory_options()
+    let options = WalkOptions::tree()
+        .with_total_budget(WalkBudget::new())
+        .with_peak_budget(
+            WalkBudget::new()
+                .with_max_entries(limits.max_directory_entries())
+                .with_max_path_bytes(limits.max_directory_path_bytes()),
+        )
+        .with_include_root(true)
+        .with_min_depth(config.min_depth)
+        .with_max_entry_depth(config.max_depth)
+        .with_contents_first(config.depth_first)
+        .with_sort_by_name(config.sorted_output)
         .with_fields(fields)
         .with_allow_symlink_components(false);
-    let root = client.attrs_with(vroot, AttrsOptions::nofollow(options.fields()))?;
     let paths = OperandPaths::new(typed, vroot);
-    let mut pending_path_bytes = vroot.as_os_str().len();
-    let mut pending = vec![PendingEntry {
-        entry: DirEntry::new(vroot.to_owned(), root),
-        depth: 0,
-        seed: None,
-        leaving: false,
-    }];
     let profiling = std::env::var("VNFS_PROFILE").as_deref() == Ok("1");
     let mut had_errors = false;
     let mut report_error = |path: &Path, depth, error: &io::Error| {
@@ -177,122 +156,46 @@ fn visit_backend<C: Vfsi>(
         had_errors = true;
         on_error(path, depth, error);
     };
-    let mut stopped = false;
-    'walk: while let Some(task) = pending.pop() {
-        let (path, attrs) = task.entry.into_parts();
-        let task_path_bytes = path.as_os_str().len();
-        pending_path_bytes -= task_path_bytes;
-        let depth = task.depth;
-        let descend = attrs.is_dir() && !task.leaving && depth < config.max_depth;
-        // A postorder directory needs its metadata only on the return visit.
-        let leave_attrs = if descend && config.depth_first && depth >= config.min_depth {
-            Some(attrs)
-        } else {
-            match emit_entry(&paths, config, depth, &path, attrs, &mut callback)? {
-                EntryDecision::Stop => {
-                    stopped = true;
-                    break;
+    // The visitor and directory fallback run synchronously, never nested.
+    let callback = std::cell::RefCell::new(&mut callback);
+    let completion = client.walk_with_errors(
+        vroot,
+        options,
+        |event| {
+            let entry = WalkEntry::from_vfs(
+                paths.render(event.entry.path())?,
+                event.depth,
+                Follow::Never,
+                event.entry.attrs().clone(),
+            );
+            Ok(match callback.borrow_mut()(entry) {
+                EntryDecision::Stop => WalkControl::Stop,
+                EntryDecision::Prune => WalkControl::SkipSubtree,
+                EntryDecision::Continue => WalkControl::Continue,
+            })
+        },
+        |path, depth, error| {
+            let path = paths.render(path)?;
+            if error.kind() == ErrorKind::FileTooLarge {
+                if profiling {
+                    eprintln!("[profile] find_fallback phase=directory reason=budget replay=none");
                 }
-                EntryDecision::Prune => continue,
-                EntryDecision::Continue => {}
-            }
-            None
-        };
-        if !descend {
-            continue;
-        }
-        let mut listing = {
-            if depth > limits.max_walk_depth().get() {
-                return Err(io::Error::from(ErrorKind::FileTooLarge));
-            }
-            // Reserve a pending Leave entry before staging children in
-            // postorder. Only paths still on the stack consume the budget.
-            let retained_entries = pending.len() + usize::from(leave_attrs.is_some());
-            let retained_path_bytes = pending_path_bytes
-                + if leave_attrs.is_some() {
-                    task_path_bytes
-                } else {
-                    0
-                };
-            let available = options.remaining_after(limits, retained_entries, retained_path_bytes);
-            match client.list_from_cursor(&path, task.seed, available) {
-                Ok(children) => children,
-                Err(error) if transport_kind(&error).is_some() => return Err(error),
-                Err(error) if error.kind() == ErrorKind::FileTooLarge => {
-                    let path = paths.render(&path)?;
-                    if profiling {
-                        eprintln!(
-                            "[profile] find_fallback phase=directory reason=budget replay=none"
-                        );
-                    }
-                    if visit_native_children(&path, depth, config, &mut callback, &mut report_error)
-                    {
-                        stopped = true;
-                        break;
-                    }
-                    CursorListing::default()
-                }
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        ErrorKind::PermissionDenied
-                            | ErrorKind::NotFound
-                            | ErrorKind::NotADirectory
-                    ) =>
-                {
-                    let path = paths.render(&path)?;
-                    report_error(&path, depth, &error);
-                    CursorListing::default()
-                }
-                Err(error) => return Err(error),
-            }
-        };
-        if let Some(attrs) = leave_attrs {
-            pending_path_bytes += task_path_bytes;
-            pending.push(PendingEntry {
-                entry: DirEntry::new(path, attrs),
-                depth,
-                seed: None,
-                leaving: true,
-            });
-        }
-        if config.sorted_output {
-            DirEntry::sort_by_file_name(&mut listing.entries);
-        }
-        // At the depth limit directories are leaves too. Emit these entries
-        // directly in listing order without staging a DFS frontier.
-        if depth + 1 == config.max_depth
-            || listing.entries.iter().all(|entry| !entry.attrs().is_dir())
-        {
-            for entry in listing.into_entries() {
-                let (path, attrs) = entry.into_parts();
-                if matches!(
-                    emit_entry(&paths, config, depth + 1, &path, attrs, &mut callback)?,
-                    EntryDecision::Stop
+                if visit_native_children(
+                    &path,
+                    depth,
+                    config,
+                    *callback.borrow_mut(),
+                    &mut report_error,
                 ) {
-                    stopped = true;
-                    break 'walk;
+                    return Ok(std::ops::ControlFlow::Break(()));
                 }
+            } else {
+                report_error(&path, depth, &error);
             }
-            continue;
-        }
-        pending.extend(
-            listing
-                .into_entries_with_cursors()
-                .rev()
-                .map(|(entry, seed)| {
-                    pending_path_bytes += entry.path().as_os_str().len();
-                    PendingEntry {
-                        seed,
-                        entry,
-                        depth: depth + 1,
-                        leaving: false,
-                    }
-                }),
-        );
-        debug_assert!(pending.len() <= limits.max_directory_entries());
-        debug_assert!(pending_path_bytes <= limits.max_directory_path_bytes());
-    }
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+    )?;
+    let stopped = completion == TraversalCompletion::Stopped;
     if profiling {
         let marker = if stopped {
             "find_walk_stopped"
