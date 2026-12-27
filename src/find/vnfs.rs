@@ -4,9 +4,7 @@ use super::matchers::WalkEntry;
 use super::{Config, Dependencies, EntryDecision, Follow};
 use std::io::{self, ErrorKind};
 use std::path::Path;
-use vnfs::directory::{
-    Attributes, DepthLimit, TraversalCompletion, WalkBudget, WalkControl, WalkOptions,
-};
+use vnfs::directory::{Attributes, DepthLimit, TraversalCompletion, WalkControl, WalkOptions};
 use vnfs::error::{native_status, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
 use vnfs::helpers::{OperandPaths, ResolvePath};
@@ -98,14 +96,7 @@ fn visit_backend<C: Vfsi>(
     mut callback: impl FnMut(WalkEntry) -> EntryDecision,
     mut on_error: impl FnMut(&Path, usize, &io::Error),
 ) -> io::Result<()> {
-    let limits = client.limits();
-    let options = WalkOptions::tree()
-        .with_total_budget(WalkBudget::new())
-        .with_peak_budget(
-            WalkBudget::new()
-                .with_max_entries(limits.max_directory_entries())
-                .with_max_path_bytes(limits.max_directory_path_bytes()),
-        )
+    let options = WalkOptions::bounded_tree(client.limits())
         .with_include_root(true)
         .with_min_depth(config.min_depth)
         .with_max_entry_depth(config.max_depth)
