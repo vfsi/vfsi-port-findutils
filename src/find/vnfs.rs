@@ -156,45 +156,42 @@ fn visit_backend<C: Vfsi>(
         had_errors = true;
         on_error(path, depth, error);
     };
-    // The visitor and directory fallback run synchronously, never nested.
-    let callback = std::cell::RefCell::new(&mut callback);
-    let completion = client.walk_with_errors(
-        vroot,
-        options,
-        |event| {
-            let entry = WalkEntry::from_vfs(
-                paths.render(event.entry.path())?,
-                event.depth,
-                Follow::Never,
-                event.entry.attrs().clone(),
-            );
-            Ok(match callback.borrow_mut()(entry) {
-                EntryDecision::Stop => WalkControl::Stop,
-                EntryDecision::Prune => WalkControl::SkipSubtree,
-                EntryDecision::Continue => WalkControl::Continue,
-            })
-        },
-        |path, depth, error| {
-            let path = paths.render(path)?;
-            if error.kind() == ErrorKind::FileTooLarge {
+    let completion = client.walk_results(vroot, options, |item| {
+        let event = match item {
+            Err(issue) if issue.listing_too_large => {
                 if profiling {
                     eprintln!("[profile] find_fallback phase=directory reason=budget replay=none");
                 }
+                let path = paths.render(issue.path)?;
                 if visit_native_children(
                     &path,
-                    depth,
+                    issue.depth,
                     config,
-                    *callback.borrow_mut(),
+                    &mut callback,
                     &mut report_error,
                 ) {
-                    return Ok(std::ops::ControlFlow::Break(()));
+                    return Ok(WalkControl::Stop);
                 }
-            } else {
-                report_error(&path, depth, &error);
+                return Ok(WalkControl::Continue);
             }
-            Ok(std::ops::ControlFlow::Continue(()))
-        },
-    )?;
+            Err(issue) => {
+                report_error(&paths.render(issue.path)?, issue.depth, &issue.error);
+                return Ok(WalkControl::Continue);
+            }
+            Ok(event) => event,
+        };
+        let entry = WalkEntry::from_vfs(
+            paths.render(event.entry.path())?,
+            event.depth,
+            Follow::Never,
+            event.entry.attrs().clone(),
+        );
+        Ok(match callback(entry) {
+            EntryDecision::Stop => WalkControl::Stop,
+            EntryDecision::Prune => WalkControl::SkipSubtree,
+            EntryDecision::Continue => WalkControl::Continue,
+        })
+    })?;
     let stopped = completion == TraversalCompletion::Stopped;
     if profiling {
         let marker = if stopped {
