@@ -89,5 +89,5 @@ cargo build --release --features vnfs
 VNFS_IMPL=nfs target/release/find /path/on/nfs -type f
 ```
 
-Maturity: experimental. This port uses `vnfs` 0.0.59 from crates.io for
+Maturity: experimental. This port uses `vnfs` 0.0.60 from crates.io for
 operand rendering, stable filename sorting and paged directory traversal.

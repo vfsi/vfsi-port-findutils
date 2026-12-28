@@ -1,4 +1,4 @@
-name: VFSI development integration
+name: VFSI integration
 on:
   push:
     branches: [vfsi]
@@ -8,23 +8,12 @@ permissions:
 jobs:
   test:
     runs-on: ubuntu-26.04
-    defaults:
-      run:
-        working-directory: gh/vfsi-port-findutils
     steps:
       - uses: actions/checkout@v7
-        with:
-          path: gh/vfsi-port-findutils
-      - uses: actions/checkout@v7
-        with:
-          repository: vmingchen/vnfs
-          ref: d9a260768990f8e307f39cb4457242409ea33fd7
-          path: vnfs
-          persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - name: Install NFS build dependencies
         run: sudo apt-get update && sudo apt-get install -y clang cmake libclang-dev libntirpc-dev liburcu-dev libkrb5-dev pkg-config
-      - name: Test development vnfs integration
+      - name: Test published vnfs integration
         run: cargo test --locked --features vnfs --lib
       - name: Build application
         run: cargo build --locked --features vnfs
