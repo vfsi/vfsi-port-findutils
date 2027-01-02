@@ -4,6 +4,7 @@ use super::matchers::WalkEntry;
 use super::{Config, Dependencies, EntryDecision, Follow};
 use std::io::{self, ErrorKind};
 use std::path::Path;
+pub use vnfs::diagnostics::profiling;
 use vnfs::directory::{Attributes, DepthLimit, TraversalCompletion, WalkControl, WalkOptions};
 use vnfs::error::{native_status, StatusCode};
 use vnfs::files::{ResourceLimits, Vfsi, VfsiExt};
@@ -105,7 +106,7 @@ fn visit_backend<C: Vfsi>(
         .with_fields(fields)
         .with_allow_symlink_components(false);
     let paths = OperandPaths::new(typed, vroot);
-    let profiling = std::env::var("VNFS_PROFILE").as_deref() == Ok("1");
+    let profiling = profiling();
     let mut had_errors = false;
     let mut report_error = |path: &Path, depth, error: &io::Error| {
         if config.ignore_readdir_race

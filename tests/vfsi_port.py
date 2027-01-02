@@ -11,6 +11,12 @@ with tempfile.TemporaryDirectory(prefix="vfsi-find-") as directory:
     (root / "sub").mkdir()
     (root / "sub/file").write_text("data")
     (root / "alias").symlink_to("sub")
+    for profile in ("", "0", "true", "01"):
+        result = subprocess.run(
+            [str(binary), str(root), "-print"], capture_output=True, check=True,
+            env=dict(os.environ, LC_ALL="C", VNFS_IMPL="local", VNFS_PROFILE=profile),
+        )
+        assert b"[profile]" not in result.stderr, result.stderr
     for expression in [["-printf", "%p %D %F %i %U %G %m %n %s\\n"], ["-maxdepth", "0"], ["-maxdepth", "0", "-sorted", "-print"], ["-depth"], ["-name", "sub", "-prune", "-o", "-print"], ["-size", "4c"]]:
         results = []
         for mode in ["off", "local"]:

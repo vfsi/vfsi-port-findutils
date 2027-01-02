@@ -558,7 +558,7 @@ fn process_vfsi(
 ) -> Option<i32> {
     let backend = vnfs::Backend::from_env()?;
     let fallback = |phase: &str, reason: &str| {
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        if vnfs::profiling() {
             eprintln!("[profile] find_fallback phase={phase} reason={reason} matcher_effects=none");
         }
         None
@@ -592,7 +592,7 @@ fn process_vfsi(
     if let Err(error) = result {
         driver.status = 1;
         report_walk_error(Some(dir.as_ref()), &vnfs::walk_error_message(&error));
-        if std::env::var("VNFS_PROFILE").as_deref() == Ok("1") {
+        if vnfs::profiling() {
             eprintln!("[profile] find_walk_failed phase=execute replay=forbidden");
         }
         // Earlier matcher effects are never replayed through walkdir.
